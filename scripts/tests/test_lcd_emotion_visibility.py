@@ -72,6 +72,7 @@ struct Image {
 };
 struct EmojiCollection {
     Image neutral, sleepy{true};
+    std::vector<std::string> GetEmojiNames() const { return {"neutral", "sleepy"}; }
     Image* GetEmojiImage(const char* emotion) {
         if (strcmp(emotion, "neutral") == 0) return &neutral;
         if (strcmp(emotion, "sleepy") == 0) return &sleepy;
@@ -102,7 +103,10 @@ struct LvglGif {
     const Image* image_dsc() const { return &frame; }
     void SetFrameCallback(std::function<void()>) {}
 };
-struct DisplayLockGuard { explicit DisplayLockGuard(void*) {} };
+struct DisplayLockGuard {
+    explicit DisplayLockGuard(void*, int = 30000) {}
+    explicit operator bool() const { return true; }
+};
 class LcdDisplay {
 public:
     bool setup_ui_called_ = true;
@@ -117,6 +121,7 @@ public:
     std::unique_ptr<LvglGif> gif_controller_;
     LcdDisplay() { image.hidden = true; }
     bool SetEmotion(const char*);
+    std::vector<std::string> GetSupportedEmotions();
     void ShowEmotion();
     void RemoveChatMessage(const char*, const char*);
     void ClearChatMessages();
@@ -124,6 +129,7 @@ public:
 '''
         driver += definition(display, "void LcdDisplay::ShowEmotion()")
         for signature in (
+            "std::vector<std::string> LcdDisplay::GetSupportedEmotions(",
             "bool LcdDisplay::SetEmotion(",
             "void LcdDisplay::RemoveChatMessage(",
             "void LcdDisplay::ClearChatMessages(",
@@ -139,6 +145,15 @@ int main(int argc, char** argv) {
     hint.children = {&hint_label};
     hint.parent = display.content_;
     const std::string scenario = argv[1];
+    if (scenario == "capabilities") {
+        auto before = display.label.text;
+        const auto names = display.GetSupportedEmotions();
+        assert((names == std::vector<std::string>{"neutral", "sleepy", "happy", "robot_2"}));
+        assert(display.label.text == before && display.image.hidden);
+        display.setup_ui_called_ = false;
+        assert(display.GetSupportedEmotions().empty());
+        return 0;
+    }
     if (scenario == "failed-gif") {
         assert(display.SetEmotion("sleepy"));
         display.theme.emojis.sleepy.decodable = false;
@@ -205,6 +220,9 @@ int main(int argc, char** argv) {
     def check_scenario(self, name):
         result = subprocess.run([str(self.executable), name], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_expression_capabilities_do_not_change_display(self):
+        self.check_scenario("capabilities")
 
     def test_startup_hint_expiry_keeps_only_the_current_image(self):
         self.check_scenario("startup")

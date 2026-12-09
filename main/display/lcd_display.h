@@ -47,6 +47,7 @@ protected:
 public:
     ~LcdDisplay();
     virtual bool SetEmotion(const char* emotion) override;
+    std::vector<std::string> GetSupportedEmotions() override;
     virtual void SetChatMessage(const char* role, const char* content) override;
     virtual void RemoveChatMessage(const char* role, const char* content) override;
     virtual void ClearChatMessages() override;

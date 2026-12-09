@@ -48,6 +48,9 @@ public:
     // an unsupported operation. For asynchronous displays, true does not promise that the
     // physical refresh has already completed. Callers are free to ignore the result.
     virtual bool SetEmotion(const char* emotion);
+    // A snapshot of available resources, not confirmation of physical rendering.
+    // Unsupported display implementations advertise nothing by default.
+    virtual std::vector<std::string> GetSupportedEmotions() { return {}; }
     virtual void SetChatMessage(const char* role, const char* content);
     // Remove a matching message without clearing newer content, when supported.
     virtual void RemoveChatMessage(const char* role, const char* content) {}
@@ -109,8 +112,8 @@ protected:
 
 class DisplayLockGuard {
 public:
-    explicit DisplayLockGuard(Display* display)
-        : display_(display), locked_(display_->Lock(30000)) {
+    explicit DisplayLockGuard(Display* display, int timeout_ms = 30000)
+        : display_(display), locked_(display_->Lock(timeout_ms)) {
         if (!locked_) {
             ESP_LOGE("Display", "Failed to lock display");
         }

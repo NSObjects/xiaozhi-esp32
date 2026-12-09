@@ -8,12 +8,14 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <vector>
 
 // Define interface for emoji collection
 class EmojiCollection {
 public:
     virtual void AddEmoji(const std::string& name, LvglImage* image);
     virtual const LvglImage* GetEmojiImage(const char* name);
+    std::vector<std::string> GetEmojiNames() const;
     virtual ~EmojiCollection();
 
 private:
