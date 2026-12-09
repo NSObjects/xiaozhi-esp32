@@ -1194,6 +1194,40 @@ void LcdDisplay::ClearChatMessages() {
 }
 #endif
 
+std::vector<std::string> LcdDisplay::GetSupportedEmotions() {
+    // Do not modify the active emotion or decode animations to discover resources.
+    // If the display is busy, leave capability negotiation empty for this connection.
+    DisplayLockGuard lock(this, 50);
+    if (!lock || !setup_ui_called_ || emoji_image_ == nullptr || current_theme_ == nullptr) {
+        return {};
+    }
+    auto theme = static_cast<LvglTheme*>(current_theme_);
+    auto collection = theme->emoji_collection();
+    auto names = collection != nullptr ? collection->GetEmojiNames() : std::vector<std::string>{};
+    if (emoji_label_ != nullptr) {
+        // Probe the same built-in glyph lookup used by SetEmotion. This list is
+        // a conservative vocabulary of candidates, not a board capability table.
+        const char* candidates[] = {
+            "neutral", "happy", "laughing", "funny", "sad", "angry", "crying", "loving",
+            "embarrassed", "surprised", "shocked", "thinking", "winking", "cool",
+            "relaxed", "delicious", "kissy", "confident", "sleepy", "silly", "confused", "robot_2"
+        };
+        for (auto name : candidates) {
+            if (std::find(names.begin(), names.end(), name) != names.end()) {
+                continue;
+            }
+            auto emoji_font = theme->emoji_font();
+            auto icon_font = theme->large_icon_font();
+            if ((emoji_font && emoji_font->font() && noto_emoji_get_utf8(name)) ||
+                (!noto_emoji_get_utf8(name) && icon_font && icon_font->font() &&
+                 material_symbols_get_utf8(name))) {
+                names.emplace_back(name);
+            }
+        }
+    }
+    return names;
+}
+
 bool LcdDisplay::SetEmotion(const char* emotion) {
     if (!setup_ui_called_) {
         ESP_LOGW(TAG, "SetEmotion('%s') called before SetupUI() - emotion will not be displayed!",

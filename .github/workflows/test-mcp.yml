@@ -7,6 +7,11 @@ on:
       - 'main/cjson_utils.h'
       - 'main/boards/common/press_to_talk_mcp_tool.*'
       - 'scripts/tests/test_mcp_server.py'
+      - 'scripts/tests/test_protocol_capabilities.py'
+      - 'main/protocols/protocol.*'
+      - 'main/protocols/websocket_protocol.*'
+      - 'main/protocols/mqtt_protocol.*'
+      - 'main/ota.*'
       - '.github/workflows/test-mcp.yml'
   pull_request:
     paths:
@@ -14,6 +19,11 @@ on:
       - 'main/cjson_utils.h'
       - 'main/boards/common/press_to_talk_mcp_tool.*'
       - 'scripts/tests/test_mcp_server.py'
+      - 'scripts/tests/test_protocol_capabilities.py'
+      - 'main/protocols/protocol.*'
+      - 'main/protocols/websocket_protocol.*'
+      - 'main/protocols/mqtt_protocol.*'
+      - 'main/ota.*'
       - '.github/workflows/test-mcp.yml'
   workflow_dispatch:
 
@@ -31,3 +41,16 @@ jobs:
         env:
           CXX: g++
         run: python3 -B -m unittest discover -s scripts/tests -p test_mcp_server.py -v
+      - name: Test transport capability negotiation (required)
+        env:
+          CXX: g++
+        run: |
+          python3 -B - <<'PY'
+          import sys
+          import unittest
+          sys.path.insert(0, "scripts/tests")
+          suite = unittest.defaultTestLoader.loadTestsFromName("test_protocol_capabilities")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun == 0:
+              sys.exit("Protocol capability tests must execute without skips")
+          PY

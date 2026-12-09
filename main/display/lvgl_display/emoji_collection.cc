@@ -18,6 +18,16 @@ const LvglImage* EmojiCollection::GetEmojiImage(const char* name) {
     return nullptr;
 }
 
+std::vector<std::string> EmojiCollection::GetEmojiNames() const {
+    std::vector<std::string> names;
+    for (const auto& [name, image] : emoji_collection_) {
+        if (image != nullptr && image->image_dsc() != nullptr) {
+            names.push_back(name);
+        }
+    }
+    return names;
+}
+
 EmojiCollection::~EmojiCollection() {
     for (auto it = emoji_collection_.begin(); it != emoji_collection_.end(); ++it) {
         delete it->second;

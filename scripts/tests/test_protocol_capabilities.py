@@ -40,6 +40,8 @@ class ProtocolCapabilitiesTest(unittest.TestCase):
                             ("websocket_protocol.cc", "WebsocketProtocol")]:
             source = (ROOT / "main/protocols" / name).read_text()
             start = source.index("std::string " + owner + "::GetHelloMessage()")
+            if owner == "WebsocketProtocol":
+                start = source.index("static void AddExpressionCapabilities(")
             hello_methods.append(source[start:source.index("\nvoid " + owner + "::ParseServerHello", start)])
         ota = (ROOT / "main/ota.cc").read_text()
         start = ota.index("    std::string data = board.GetSystemInfoJson();")
@@ -49,6 +51,7 @@ class ProtocolCapabilitiesTest(unittest.TestCase):
             #include <iostream>
             #include <iterator>
             #include <string>
+            #include <vector>
             #include <cJSON.h>
             #include "cjson_utils.h"
             #define OPUS_FRAME_DURATION_MS 60
@@ -71,8 +74,15 @@ class ProtocolCapabilitiesTest(unittest.TestCase):
                 std::string GetHelloMessage();
             };
             struct NetworkError { static NetworkError ProtocolError() { return {}; } };
+            struct Display {
+                std::vector<std::string> names;
+                std::vector<std::string> GetSupportedEmotions() { return names; }
+            };
             struct Board {
                 std::string body;
+                Display display;
+                static Board& GetInstance() { static Board board; return board; }
+                Display* GetDisplay() { return &display; }
                 std::string GetSystemInfoJson() { return body; }
             };
         ''') + capabilities + "\n" + "\n".join(hello_methods) + r'''
@@ -83,6 +93,9 @@ class ProtocolCapabilitiesTest(unittest.TestCase):
             }
             int main(int argc, char** argv) {
                 Assets::GetInstance().capability.glyph_push = argc > 1 && std::string(argv[1]) == "glyph";
+                if (argc > 2 && std::string(argv[2]) == "expressions") {
+                    Board::GetInstance().display.names = {"happy", "happy", "INVALID", "neutral", "-bad", "too long"};
+                }
                 MqttProtocol mqtt;
                 WebsocketProtocol ws;
                 std::cout << mqtt.GetHelloMessage() << '\n' << ws.GetHelloMessage() << '\n';
@@ -106,9 +119,9 @@ class ProtocolCapabilitiesTest(unittest.TestCase):
                 raise RuntimeError("Capability host compile failed:\n" + result.stderr)
             cls.binaries[aec] = binary
 
-    def messages(self, body, aec=False, glyph=False):
+    def messages(self, body, aec=False, glyph=False, expressions=False):
         result = subprocess.run(
-            [str(self.binaries[aec]), "glyph" if glyph else ""],
+            [str(self.binaries[aec]), "glyph" if glyph else "", "expressions" if expressions else ""],
             input=body, text=True, capture_output=True, check=True,
         )
 
@@ -155,6 +168,14 @@ class ProtocolCapabilitiesTest(unittest.TestCase):
                     else:
                         self.assertNotIn("text_font", mqtt)
                         self.assertNotIn("text_font", ws)
+
+    def test_websocket_advertises_only_valid_unique_expression_names(self):
+        mqtt, ws, ota = self.messages("{}", expressions=True)
+        self.assertEqual(ws["expressions"], ["happy", "neutral"])
+        self.assertNotIn("expressions", mqtt)
+        self.assertNotIn("expressions", ota["protocol"])
+        _, ws, _ = self.messages("{}")
+        self.assertNotIn("expressions", ws)
 
     def test_empty_and_whitespace_root_objects_remain_valid(self):
         for body in ("{}", "{  }", "  \n{}\n", '{ "version": 2 }\n'):

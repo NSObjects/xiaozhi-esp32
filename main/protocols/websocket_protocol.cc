@@ -1,6 +1,7 @@
 #include "websocket_protocol.h"
 #include "application.h"
 #include "board.h"
+#include "display.h"
 #include "settings.h"
 #include "system_info.h"
 
@@ -207,12 +208,60 @@ bool WebsocketProtocol::OpenAudioChannel() {
     return true;
 }
 
+// Match the server's bounded optional capability list. Do not advertise
+// invalid asset names or guess support from the board type.
+static void AddExpressionCapabilities(cJSON* root, Display* display) {
+    if (display == nullptr) {
+        return;
+    }
+    auto names = display->GetSupportedEmotions();
+    auto list = cJSON_CreateArray();
+    if (list == nullptr) {
+        return;
+    }
+    for (const auto& name : names) {
+        if (name.empty() || name.size() > 64 || cJSON_GetArraySize(list) >= 32) {
+            continue;
+        }
+        bool valid = true;
+        for (size_t i = 0; i < name.size(); ++i) {
+            const char ch = name[i];
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                  (i > 0 && (ch == '_' || ch == '-')))) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) {
+            continue;
+        }
+        bool duplicate = false;
+        const cJSON* item = nullptr;
+        cJSON_ArrayForEach(item, list) {
+            if (name == item->valuestring) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            auto value = cJSON_CreateString(name.c_str());
+            if (value != nullptr && !cJSON_AddItemToArray(list, value)) {
+                cJSON_Delete(value);
+            }
+        }
+    }
+    if (cJSON_GetArraySize(list) == 0 || !cJSON_AddItemToObject(root, "expressions", list)) {
+        cJSON_Delete(list);
+    }
+}
+
 std::string WebsocketProtocol::GetHelloMessage() {
     // keys: message type, version, audio_params (format, sample_rate, channels)
     cJSON* root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "type", "hello");
     cJSON_AddNumberToObject(root, "version", version_);
     AddClientCapabilities(root);
+    AddExpressionCapabilities(root, Board::GetInstance().GetDisplay());
     cJSON_AddStringToObject(root, "transport", "websocket");
     cJSON* audio_params = cJSON_CreateObject();
     cJSON_AddStringToObject(audio_params, "format", "opus");
