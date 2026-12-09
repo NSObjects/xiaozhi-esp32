@@ -609,6 +609,7 @@ void Application::InitializeProtocol() {
     protocol_->OnAudioChannelClosed([this, &board]() {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         Schedule([this]() {
+            auto_reply_pending_ = false;
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
             SetDeviceState(kDeviceStateIdle);
@@ -662,19 +663,12 @@ void Application::InitializeProtocol() {
             }
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
+                    auto_reply_pending_ = false;
                     aborted_ = false;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
-                Schedule([this]() {
-                    if (GetDeviceState() == kDeviceStateSpeaking) {
-                        if (listening_mode_ == kListeningModeManualStop) {
-                            SetDeviceState(kDeviceStateIdle);
-                        } else {
-                            SetDeviceState(kDeviceStateListening);
-                        }
-                    }
-                });
+                Schedule([this]() { HandleTtsStop(); });
             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
                 auto text = cJSON_GetObjectItem(root, "text");
                 if (cJSON_IsString(text)) {
@@ -700,8 +694,10 @@ void Application::InitializeProtocol() {
                     glyphs.clear();
                 }
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
-                Schedule([display, message = std::string(text->valuestring),
+                Schedule([this, display, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
+                    auto_reply_pending_ = GetDeviceState() == kDeviceStateListening &&
+                                          listening_mode_ == kListeningModeAutoStop;
                     display->AddTextGlyphs(glyphs, bpp);
                     display->SetChatMessage("user", message.c_str());
                 });
@@ -1036,6 +1032,9 @@ void Application::HandleStateChangedEvent() {
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
     pending_listening_start_ = false;
+    if (new_state != kDeviceStateListening) {
+        auto_reply_pending_ = false;
+    }
 
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
@@ -1182,6 +1181,7 @@ void Application::StartListeningAudio() {
     }
 
     // Send the start listening command
+    auto_reply_pending_ = false;
     protocol_->SendStartListening(listening_mode_);
     audio_service_.EnableVoiceProcessing(true);
 
@@ -1191,6 +1191,33 @@ void Application::StartListeningAudio() {
     if (play_popup_on_listening_) {
         play_popup_on_listening_ = false;
         audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+    }
+}
+
+// A control-only reply has no tts/start. In auto mode, the device is
+// still Listening, but the server has completed the previous capture.
+// A final STT marks that specific reply; an unsolicited or duplicate stop
+// must not start another capture. Manual and realtime modes are unchanged.
+void Application::HandleTtsStop() {
+    const bool had_auto_reply = auto_reply_pending_;
+    auto_reply_pending_ = false;
+    const auto state = GetDeviceState();
+    if (state == kDeviceStateSpeaking) {
+        SetDeviceState(listening_mode_ == kListeningModeManualStop ?
+                       kDeviceStateIdle : kDeviceStateListening);
+        return;
+    }
+    if (!had_auto_reply || state != kDeviceStateListening ||
+        listening_mode_ != kListeningModeAutoStop ||
+        !protocol_ || !protocol_->IsAudioChannelOpened()) {
+        return;
+    }
+    // Keep the current display emotion and do not fabricate a Speaking
+    // transition or play a popup for a reply that contained no audio.
+    if (audio_service_.IsPlaybackIdle()) {
+        StartListeningAudio();
+    } else {
+        pending_listening_start_ = true;
     }
 }
 
@@ -1281,12 +1308,14 @@ void Application::Schedule(std::function<void()>&& callback) {
 void Application::AbortSpeaking(AbortReason reason) {
     ESP_LOGI(TAG, "Abort speaking");
     aborted_ = true;
+    auto_reply_pending_ = false;
     if (protocol_) {
         protocol_->SendAbortSpeaking(reason);
     }
 }
 
 void Application::SetListeningMode(ListeningMode mode) {
+    auto_reply_pending_ = false;
     listening_mode_ = mode;
     SetDeviceState(kDeviceStateListening);
 }
