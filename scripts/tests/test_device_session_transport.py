@@ -98,6 +98,7 @@ int main() {
 #define pdFALSE false
 #define pdMS_TO_TICKS(ms) (ms)
 #define ESP_LOGE(...)
+#define ESP_LOGI(...)
 using EventBits_t = unsigned;
 using EventGroupHandle_t = unsigned*;
 EventGroupHandle_t xEventGroupCreate() { return new unsigned(0); }
