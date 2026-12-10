@@ -89,8 +89,8 @@ public:
     }
 
     bool AcceptStarted(uint64_t generation, std::string_view session, std::string_view request,
-                       std::string_view conversation) {
-        if (!Matches(generation, session) || phase_ != Phase::Starting ||
+                       std::string_view conversation, Time now) {
+        if (!Matches(generation, session) || phase_ != Phase::Starting || ControlExpired(now) ||
             request != request_ || !ValidID(conversation)) {
             return false;
         }
@@ -115,8 +115,8 @@ public:
     }
 
     bool AcceptEnded(uint64_t generation, std::string_view session, std::string_view request,
-                     std::string_view conversation) {
-        if (!Matches(generation, session) || phase_ != Phase::Ending ||
+                     std::string_view conversation, Time now) {
+        if (!Matches(generation, session) || phase_ != Phase::Ending || ControlExpired(now) ||
             request != request_ || conversation != conversation_) {
             return false;
         }
