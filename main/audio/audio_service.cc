@@ -180,7 +180,9 @@ void AudioService::Stop() {
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         ++playback_generation_;
+        ++uplink_generation_;
         audio_encode_queue_.clear();
+        audio_send_queue_.clear();
         audio_decode_queue_.clear();
         audio_playback_queue_.clear();
         audio_testing_queue_.clear();
@@ -490,16 +492,18 @@ void AudioService::OpusCodecTask() {
                     packet->payload.resize(out.encoded_bytes);
 
                     if (task.type == kAudioTaskTypeEncodeToSendQueue) {
+                        bool queued = false;
                         {
                             std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
-                            /* Never let a full send queue stall encoding: stale realtime
-                             * audio is useless to the server, so drop the oldest packet. */
-                            if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
-                                audio_send_queue_.pop_front();
+                            if (uplink_enabled_ && task.uplink_generation == uplink_generation_) {
+                                if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
+                                    audio_send_queue_.pop_front();
+                                }
+                                audio_send_queue_.push_back(std::move(packet));
+                                queued = true;
                             }
-                            audio_send_queue_.push_back(std::move(packet));
                         }
-                        if (callbacks_.on_send_queue_available) {
+                        if (queued && callbacks_.on_send_queue_available) {
                             callbacks_.on_send_queue_available();
                         }
                     } else if (task.type == kAudioTaskTypeEncodeToTestingQueue) {
@@ -576,6 +580,10 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
         /* Push the task to the encode queue */
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
 
+        if (type == kAudioTaskTypeEncodeToSendQueue && !uplink_enabled_) {
+            return;
+        }
+        task.uplink_generation = uplink_generation_;
         /* If the task is to send queue, we need to set the timestamp */
         if (type == kAudioTaskTypeEncodeToSendQueue && !timestamp_queue_.empty()) {
             task.timestamp = timestamp_queue_.front();
@@ -797,6 +805,16 @@ bool AudioService::IsIdle() {
 bool AudioService::IsPlaybackIdle() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     return IsPlaybackDrainedLocked();
+}
+
+void AudioService::ResetVoiceUplink(bool enabled) {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    ++uplink_generation_;
+    uplink_enabled_ = enabled;
+    audio_encode_queue_.clear();
+    audio_send_queue_.clear();
+    timestamp_queue_.clear();
+    audio_queue_cv_.notify_all();
 }
 
 void AudioService::ResetDecoder() {
