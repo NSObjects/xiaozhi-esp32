@@ -10,6 +10,8 @@ on:
       - 'scripts/tests/test_protocol_capabilities.py'
       - 'main/protocols/protocol.*'
       - 'main/protocols/websocket_protocol.*'
+      - 'main/protocols/device_session_state.h'
+      - 'scripts/tests/test_device_session_state.py'
       - 'main/protocols/mqtt_protocol.*'
       - 'main/ota.*'
       - '.github/workflows/test-mcp.yml'
@@ -22,6 +24,8 @@ on:
       - 'scripts/tests/test_protocol_capabilities.py'
       - 'main/protocols/protocol.*'
       - 'main/protocols/websocket_protocol.*'
+      - 'main/protocols/device_session_state.h'
+      - 'scripts/tests/test_device_session_state.py'
       - 'main/protocols/mqtt_protocol.*'
       - 'main/ota.*'
       - '.github/workflows/test-mcp.yml'
@@ -54,3 +58,7 @@ jobs:
           if not result.wasSuccessful() or result.skipped or result.testsRun == 0:
               sys.exit("Protocol capability tests must execute without skips")
           PY
+      - name: Test device session state (required)
+        env:
+          CXX: g++
+        run: python3 -B -m unittest discover -s scripts/tests -p test_device_session_state.py -v
