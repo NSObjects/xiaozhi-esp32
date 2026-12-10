@@ -1,0 +1,38 @@
+name: Korvo2 WiFi demo build
+
+on:
+  pull_request:
+    paths:
+      - 'main/application.*'
+      - 'main/audio/**'
+      - 'main/protocols/**'
+      - 'main/ota.*'
+      - 'main/boards/common/*camera*'
+      - 'main/boards/espressif/esp32-s3-korvo-2-v3.0/**'
+      - 'main/CMakeLists.txt'
+      - 'main/idf_component.yml'
+      - 'scripts/build.py'
+      - '.github/workflows/build-korvo2-demo.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build esp32s3-korvo2-v3 WiFi
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v6.1
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build target WiFi board
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          python scripts/build.py espressif/esp32-s3-korvo-2-v3.0 --name esp32s3-korvo2-v3 --language zh-CN
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xiaozhi_korvo2_wifi_${{ github.sha }}
+          path: build/merged-binary.bin
+          if-no-files-found: error

@@ -20,6 +20,7 @@ class SilentReplyLifecycleTest(unittest.TestCase):
         application = (ROOT / "main/application.cc").read_text()
         driver = r'''
 #include <cassert>
+#include <chrono>
 enum DeviceState { kDeviceStateIdle, kDeviceStateListening, kDeviceStateSpeaking };
 enum ListeningMode { kListeningModeAutoStop, kListeningModeManualStop, kListeningModeRealtime };
 struct Protocol {
@@ -38,6 +39,12 @@ struct Application {
     AudioService audio_service_;
     bool auto_reply_pending_ = true;
     bool pending_listening_start_ = false;
+    bool session_voice_ = false;
+    bool manual_reply_pending_ = false;
+    bool manual_end_after_drain_ = false;
+    std::chrono::steady_clock::time_point manual_reply_deadline_{};
+    int finished = 0;
+    void FinishManualConversation() { ++finished; manual_end_after_drain_ = false; }
     int starts = 0;
     DeviceState GetDeviceState() { return state; }
     void SetDeviceState(DeviceState next) { state = next; }
@@ -92,6 +99,24 @@ int main() {
         app.HandleTtsStop();
         assert(app.starts == 0 && !app.auto_reply_pending_);
         assert(app.state == (mode == kListeningModeManualStop ? kDeviceStateIdle : kDeviceStateListening));
+    }
+    {
+        Application app;
+        app.session_voice_ = true;
+        app.listening_mode_ = kListeningModeManualStop;
+        app.manual_reply_pending_ = true;
+        app.HandleTtsStop();
+        assert(app.finished == 1 && app.starts == 0);
+    }
+    {
+        Application app;
+        app.session_voice_ = true;
+        app.listening_mode_ = kListeningModeManualStop;
+        app.manual_reply_pending_ = true;
+        app.audio_service_.idle = false;
+        app.state = kDeviceStateSpeaking;
+        app.HandleTtsStop();
+        assert(!app.manual_reply_pending_ && app.manual_end_after_drain_ && app.finished == 0);
     }
     for (auto mode : {kListeningModeManualStop, kListeningModeRealtime}) {
         Application app;

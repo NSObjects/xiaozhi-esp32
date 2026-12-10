@@ -14,6 +14,12 @@ on:
       - 'main/protocols/device_session_wire.h'
       - 'main/protocols/device_session_transport.h'
       - 'main/protocols/device_session_control.h'
+      - 'main/application.*'
+      - 'main/audio/audio_service.*'
+      - 'main/audio/engines/afe_audio_engine.*'
+      - 'main/audio/engines/lite_audio_engine.*'
+      - 'scripts/tests/test_silent_reply_lifecycle.py'
+      - 'scripts/tests/test_device_session_application.py'
       - 'scripts/tests/test_device_session_inbox.py'
       - 'scripts/tests/test_device_session_transport.py'
       - 'scripts/tests/test_device_session_wire.py'
@@ -34,6 +40,12 @@ on:
       - 'main/protocols/device_session_wire.h'
       - 'main/protocols/device_session_transport.h'
       - 'main/protocols/device_session_control.h'
+      - 'main/application.*'
+      - 'main/audio/audio_service.*'
+      - 'main/audio/engines/afe_audio_engine.*'
+      - 'main/audio/engines/lite_audio_engine.*'
+      - 'scripts/tests/test_silent_reply_lifecycle.py'
+      - 'scripts/tests/test_device_session_application.py'
       - 'scripts/tests/test_device_session_inbox.py'
       - 'scripts/tests/test_device_session_transport.py'
       - 'scripts/tests/test_device_session_wire.py'
@@ -87,3 +99,9 @@ jobs:
         env:
           CXX: g++
         run: python3 -B -m unittest discover -s scripts/tests -p test_device_session_inbox.py -v
+      - name: Test device session application (required)
+        env:
+          CXX: g++
+        run: |
+          python3 -B -m unittest discover -s scripts/tests -p test_silent_reply_lifecycle.py -v
+          python3 -B -m unittest discover -s scripts/tests -p test_device_session_application.py -v

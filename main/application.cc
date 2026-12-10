@@ -132,6 +132,7 @@ void Application::Initialize() {
         switch (event) {
             case NetworkEvent::Scanning:
                 display->ShowNotification(Lang::Strings::SCANNING_WIFI, 30000);
+                network_available_ = false;
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
                 break;
             case NetworkEvent::Connecting: {
@@ -151,10 +152,12 @@ void Application::Initialize() {
                 std::string msg = Lang::Strings::CONNECTED_TO;
                 msg += data;
                 display->ShowNotification(msg.c_str(), 30000);
+                network_available_ = true;
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_CONNECTED);
                 break;
             }
             case NetworkEvent::Disconnected:
+                network_available_ = false;
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
                 break;
             case NetworkEvent::WifiConfigModeEnter:
@@ -208,6 +211,9 @@ void Application::Run() {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
 
         if (bits & MAIN_EVENT_ERROR) {
+            if (protocol_ready_ && protocol_ && session_voice_) {
+                protocol_->CloseAudioChannel();
+            }
             if (GetDeviceState() == kDeviceStateNotifying) {
                 StopNotification();
             }
@@ -216,12 +222,12 @@ void Application::Run() {
                   Lang::Sounds::OGG_EXCLAMATION);
         }
 
-        if (bits & MAIN_EVENT_NETWORK_CONNECTED) {
-            HandleNetworkConnectedEvent();
-        }
-
-        if (bits & MAIN_EVENT_NETWORK_DISCONNECTED) {
-            HandleNetworkDisconnectedEvent();
+        if (bits & (MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED)) {
+            if (network_available_) {
+                HandleNetworkConnectedEvent();
+            } else {
+                HandleNetworkDisconnectedEvent();
+            }
         }
 
         if (bits & MAIN_EVENT_ACTIVATION_DONE) {
@@ -235,6 +241,9 @@ void Application::Run() {
         if (bits & MAIN_EVENT_PLAYBACK_DRAINED) {
             if (audio_service_.IsPlaybackIdle()) {
                 notify_player_.OnPlaybackDrained();
+            }
+            if (manual_end_after_drain_ && audio_service_.IsPlaybackIdle()) {
+                FinishManualConversation();
             }
             // Deferred listening start (auto mode): the playback queue has
             // drained, so it is now safe to enable voice processing.
@@ -257,8 +266,8 @@ void Application::Run() {
             HandleStopListeningEvent();
         }
 
-        if ((bits & MAIN_EVENT_PROTOCOL_PENDING) && protocol_) {
-            protocol_->ProcessPending();
+        if (bits & MAIN_EVENT_PROTOCOL_PENDING) {
+            PollDeviceSession();
         }
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
@@ -296,6 +305,7 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
+            PollDeviceSession();
             clock_ticks_++;
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
@@ -336,6 +346,9 @@ void Application::HandleNetworkConnectedEvent() {
             "activation", 4096 * 2, this, 2, &activation_task_handle_);
     }
 
+    if (protocol_ready_ && protocol_ && state != kDeviceStateUpgrading) {
+        protocol_->SetDeviceSessionNetworkAvailable(true);
+    }
     // Update the status bar immediately to show the network state
     auto display = Board::GetInstance().GetDisplay();
     display->UpdateStatusBar(true);
@@ -347,10 +360,13 @@ void Application::HandleNetworkDisconnectedEvent() {
     if (state == kDeviceStateNotifying) {
         StopNotification();
     }
-    if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
-        state == kDeviceStateSpeaking) {
-        ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
-        protocol_->CloseAudioChannel();
+    if (protocol_ready_ && protocol_) {
+        const bool was_v2 = protocol_->UsesDeviceSessionV2();
+        protocol_->SetDeviceSessionNetworkAvailable(false);
+        if (!was_v2 && (state == kDeviceStateConnecting || state == kDeviceStateListening ||
+                        state == kDeviceStateSpeaking)) {
+            protocol_->CloseAudioChannel();
+        }
     }
 
     // Update the status bar immediately to show the network state
@@ -383,6 +399,10 @@ void Application::HandleActivationDoneEvent() {
 
     // Release OTA object after activation is complete
     ota_.reset();
+    protocol_ready_ = true;
+    if (protocol_) {
+        protocol_->SetDeviceSessionNetworkAvailable(network_available_.load());
+    }
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
 
@@ -597,6 +617,12 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
+        ++voice_generation_;
+        if (protocol_->UsesDeviceSessionV2()) {
+            session_voice_ = true;
+            manual_reply_pending_ = manual_end_after_drain_ = false;
+        }
+        audio_service_.ResetVoiceUplink(true);
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
             ESP_LOGW(TAG,
@@ -608,7 +634,22 @@ void Application::InitializeProtocol() {
 
     protocol_->OnAudioChannelClosed([this, &board]() {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
-        Schedule([this]() {
+        if (session_voice_.exchange(false)) {
+            // V2 closes on the owner task after fencing the receive callback.
+            ++voice_generation_;
+            manual_reply_pending_ = manual_end_after_drain_ = false;
+            pending_listening_start_ = auto_reply_pending_ = false;
+            audio_service_.ResetVoiceUplink(false);
+            audio_service_.EnableVoiceProcessing(false);
+            audio_service_.ResetDecoder();
+            SetDeviceState(kDeviceStateIdle);
+            return;
+        }
+        const auto generation = ++voice_generation_;
+        Schedule([this, generation]() {
+            if (voice_generation_.load() != generation) {
+                return;
+            }
             auto_reply_pending_ = false;
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
@@ -662,13 +703,13 @@ void Application::InitializeProtocol() {
                 return;
             }
             if (strcmp(state->valuestring, "start") == 0) {
-                Schedule([this]() {
+                ScheduleVoice([this]() {
                     auto_reply_pending_ = false;
                     aborted_ = false;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
-                Schedule([this]() { HandleTtsStop(); });
+                ScheduleVoice([this]() { HandleTtsStop(); });
             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
                 auto text = cJSON_GetObjectItem(root, "text");
                 if (cJSON_IsString(text)) {
@@ -678,7 +719,7 @@ void Application::InitializeProtocol() {
                         glyphs.clear();
                     }
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
-                    Schedule([display, message = std::string(text->valuestring),
+                    ScheduleVoice([display, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("assistant", message.c_str());
@@ -694,7 +735,7 @@ void Application::InitializeProtocol() {
                     glyphs.clear();
                 }
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
-                Schedule([this, display, message = std::string(text->valuestring),
+                ScheduleVoice([this, display, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
                     auto_reply_pending_ = GetDeviceState() == kDeviceStateListening &&
                                           listening_mode_ == kListeningModeAutoStop;
@@ -705,7 +746,7 @@ void Application::InitializeProtocol() {
         } else if (strcmp(type->valuestring, "llm") == 0) {
             auto emotion = cJSON_GetObjectItem(root, "emotion");
             if (cJSON_IsString(emotion)) {
-                Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
+                ScheduleVoice([display, emotion_str = std::string(emotion->valuestring)]() {
                     display->SetEmotion(emotion_str.c_str());
                 });
             }
@@ -757,6 +798,34 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->Start();
+}
+
+void Application::ScheduleVoice(std::function<void()>&& callback) {
+    const auto generation = voice_generation_.load();
+    const bool v2 = session_voice_.load();
+    Schedule([this, generation, v2, callback = std::move(callback)]() {
+        if (voice_generation_.load() == generation && (!v2 || session_voice_)) {
+            callback();
+        }
+    });
+}
+
+void Application::PollDeviceSession() {
+    if (!protocol_ready_ || !protocol_ || GetDeviceState() == kDeviceStateUpgrading) {
+        return;
+    }
+    protocol_->ProcessPending();
+    if ((manual_reply_pending_ || manual_end_after_drain_) &&
+        std::chrono::steady_clock::now() >= manual_reply_deadline_) {
+        FinishManualConversation();
+    }
+}
+
+void Application::FinishManualConversation() {
+    manual_reply_pending_ = manual_end_after_drain_ = false;
+    if (protocol_ && session_voice_) {
+        protocol_->CloseAudioChannel();
+    }
 }
 
 void Application::ShowActivationCode(const std::string& code, const std::string& message) {
@@ -897,6 +966,10 @@ void Application::HandleStartListeningEvent() {
         return;
     }
 
+    if (session_voice_ && (manual_reply_pending_ || manual_end_after_drain_)) {
+        FinishManualConversation();
+        state = GetDeviceState();
+    }
     if (state == kDeviceStateIdle) {
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
@@ -921,6 +994,36 @@ void Application::HandleStopListeningEvent() {
         SetDeviceState(kDeviceStateWifiConfiguring);
         return;
     } else if (state == kDeviceStateListening) {
+        if (protocol_ && session_voice_ && listening_mode_ == kListeningModeManualStop) {
+            if (manual_reply_pending_ || manual_end_after_drain_) {
+                return;
+            }
+            // Stop capture, flush available encoded packets, retain the
+            // conversation until terminal reply and playback drain.
+            audio_service_.EnableVoiceProcessing(false);
+            // The producer is now fenced; let complete PCM frames already
+            // queued or encoding finish, but never stall the owner indefinitely.
+            if (!audio_service_.WaitForVoiceEncoding(std::chrono::milliseconds(200))) {
+                ESP_LOGW(TAG, "Voice encoder drain timed out");
+            }
+            while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+                if (!protocol_->SendAudio(std::move(packet))) {
+                    protocol_->CloseAudioChannel();
+                    return;
+                }
+            }
+            audio_service_.ResetVoiceUplink(false);
+            manual_reply_pending_ = true;
+            manual_reply_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            protocol_->SendStopListening();
+            return;
+        }
+        if (protocol_ && session_voice_) {
+            // Explicitly leaving a continuous conversation is an end,
+            // not another capture stop with an orphaned active session.
+            protocol_->CloseAudioChannel();
+            return;
+        }
         if (protocol_) {
             protocol_->SendStopListening();
         }
@@ -937,6 +1040,11 @@ void Application::HandleWakeWordDetectedEvent() {
     auto wake_word = audio_service_.GetLastWakeWord();
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
 
+    if (session_voice_ && (manual_reply_pending_ || manual_end_after_drain_)) {
+        FinishManualConversation();
+        BeginWakeWordInvoke(wake_word);
+        return;
+    }
     if (state == kDeviceStateIdle) {
         BeginWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateNotifying) {
@@ -1176,10 +1284,14 @@ void Application::HideStartupWakeWordHint() {
 void Application::StartListeningAudio() {
     // Runs in the main loop, either directly from HandleStateChangedEvent or
     // deferred via MAIN_EVENT_PLAYBACK_DRAINED once the playback queue drains.
-    if (GetDeviceState() != kDeviceStateListening) {
+    if (GetDeviceState() != kDeviceStateListening || manual_reply_pending_ ||
+        manual_end_after_drain_ || !protocol_ || !protocol_->IsAudioChannelOpened()) {
         return;
     }
 
+    if (session_voice_) {
+        audio_service_.ResetVoiceUplink(true);
+    }
     // Send the start listening command
     auto_reply_pending_ = false;
     protocol_->SendStartListening(listening_mode_);
@@ -1202,6 +1314,17 @@ void Application::HandleTtsStop() {
     const bool had_auto_reply = auto_reply_pending_;
     auto_reply_pending_ = false;
     const auto state = GetDeviceState();
+    if (session_voice_ && listening_mode_ == kListeningModeManualStop &&
+        (manual_reply_pending_ || state == kDeviceStateSpeaking)) {
+        manual_reply_pending_ = false;
+        if (audio_service_.IsPlaybackIdle()) {
+            FinishManualConversation();
+        } else {
+            manual_end_after_drain_ = true;
+            manual_reply_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        }
+        return;
+    }
     if (state == kDeviceStateSpeaking) {
         SetDeviceState(listening_mode_ == kListeningModeManualStop ?
                        kDeviceStateIdle : kDeviceStateListening);
@@ -1351,10 +1474,13 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
         StopNotification();
     }
 
-    // Close audio channel if it's open
-    if (protocol_ && protocol_->IsAudioChannelOpened()) {
-        ESP_LOGI(TAG, "Closing audio channel before firmware upgrade");
-        protocol_->CloseAudioChannel();
+    // Suspend the entire V2 transport, including idle control traffic.
+    if (protocol_ready_ && protocol_) {
+        const bool was_v2 = protocol_->UsesDeviceSessionV2();
+        protocol_->SetDeviceSessionNetworkAvailable(false);
+        if (!was_v2 && protocol_->IsAudioChannelOpened()) {
+            protocol_->CloseAudioChannel();
+        }
     }
     ESP_LOGI(TAG, "Starting firmware upgrade from URL: %s", upgrade_url.c_str());
 
@@ -1388,6 +1514,10 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
         Alert(Lang::Strings::ERROR, Lang::Strings::UPGRADE_FAILED, "cancel",
               Lang::Sounds::OGG_EXCLAMATION);
         vTaskDelay(pdMS_TO_TICKS(3000));
+        if (protocol_ready_ && protocol_) {
+            SetDeviceState(kDeviceStateIdle);
+            protocol_->SetDeviceSessionNetworkAvailable(network_available_.load());
+        }
         return false;
     } else {
         // Upgrade success, reboot immediately
@@ -1437,7 +1567,7 @@ bool Application::CanEnterSleepMode() {
         return false;
     }
 
-    if (protocol_ && protocol_->IsAudioChannelOpened()) {
+    if (protocol_ && (protocol_->IsAudioChannelOpened() || protocol_->KeepsDeviceAwake())) {
         return false;
     }
 
@@ -1503,7 +1633,11 @@ void Application::ResetProtocol() {
         if (protocol_ && protocol_->IsAudioChannelOpened()) {
             protocol_->CloseAudioChannel();
         }
-        // Reset protocol
+        if (protocol_ready_ && protocol_) {
+            protocol_->SetDeviceSessionNetworkAvailable(false);
+        }
+        ++voice_generation_;
+        protocol_ready_ = false;
         protocol_.reset();
     });
 }

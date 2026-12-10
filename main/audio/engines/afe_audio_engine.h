@@ -88,6 +88,9 @@ private:
     std::vector<int16_t> input_buffer_;
     std::vector<int16_t> output_buffer_;
     std::mutex input_buffer_mutex_;
+    // Serializes voice output callbacks with voice enable/disable.
+    std::mutex voice_output_mutex_;
+    uint32_t voice_generation_ = 0;
 
     std::function<void(const std::string&)> wake_word_detected_callback_;
     std::function<void(std::vector<int16_t>&&)> output_callback_;
@@ -106,9 +109,9 @@ private:
     void UpdateAecState();
     void ApplyAfeControls();
     void ApplyPendingReset();
-    void OutputRawAudio(const std::vector<int16_t>& data);
+    void OutputRawAudio(const std::vector<int16_t>& data, uint32_t generation);
     void HandleWakeWordResult(const afe_fetch_result_t* result);
-    void HandleVoiceResult(const afe_fetch_result_t* result);
+    void HandleVoiceResult(const afe_fetch_result_t* result, uint32_t generation);
 };
 
 #endif
