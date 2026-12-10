@@ -1,3 +1,4 @@
+#include "protocols/device_session_state.h"
 #include "ota.h"
 #include "assets/lang_config.h"
 #include "cjson_utils.h"
@@ -235,8 +236,19 @@ NetworkResult<> Ota::CheckVersion() {
     cJSON *websocket = cJSON_GetObjectItem(root, "websocket");
     if (cJSON_IsObject(websocket)) {
         Settings settings("websocket", true);
+        const auto session_hint = cJSON_GetObjectItemCaseSensitive(websocket, device_session::kOtaHintKey);
+        const int hint = cJSON_IsNumber(session_hint) && session_hint->valuedouble == 1 ? 1 : 0;
+        if (settings.GetInt(device_session::kOtaHintKey) != hint) {
+            settings.SetInt(device_session::kOtaHintKey, hint);
+        }
         cJSON *item = NULL;
         cJSON_ArrayForEach(item, websocket) {
+            // Old experimental servers sent a 17-byte key. Never pass an
+            // unsupported NVS key to Settings::SetInt/SetString (fatal).
+            if (!device_session::IsNvsKey(item->string) ||
+                std::string_view(item->string) == device_session::kOtaHintKey) {
+                continue;
+            }
             if (cJSON_IsString(item)) {
                 if (settings.GetString(item->string) != item->valuestring) {
                     settings.SetString(item->string, item->valuestring);
