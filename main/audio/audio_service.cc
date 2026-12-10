@@ -836,6 +836,15 @@ void AudioService::ResetConversationAudio(bool capture_enabled) {
     }
 }
 
+void AudioService::RestoreLegacyCapture() {
+    // A server may stop echoing V2 on a subsequent connection. Restore
+    // admission without changing the ordinary legacy audio lifecycle.
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    if (!capture_fence_.enabled()) {
+        capture_fence_.Reset(true);
+    }
+}
+
 void AudioService::ResetDecoder() {
     bool notify_drained = false;
     {

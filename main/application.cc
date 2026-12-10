@@ -602,6 +602,8 @@ void Application::InitializeProtocol() {
         v2_voice_open_ = v2;
         if (v2) {
             audio_service_.ResetConversationAudio(true);
+        } else {
+            audio_service_.RestoreLegacyCapture();
         }
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {

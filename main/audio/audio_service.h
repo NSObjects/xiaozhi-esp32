@@ -151,6 +151,7 @@ public:
     void ResetDecoder();
     // Called at explicit conversation boundaries, not listen/stop or abort.
     void ResetConversationAudio(bool capture_enabled);
+    void RestoreLegacyCapture();
     void SetModelsList(srmodel_list_t* models_list);
 
 private:
