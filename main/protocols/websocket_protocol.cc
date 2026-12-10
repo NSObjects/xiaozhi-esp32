@@ -75,7 +75,7 @@ bool WebsocketProtocol::SendText(const std::string& text) {
 
 bool WebsocketProtocol::IsAudioChannelOpened() const {
     return audio_open_ && websocket_ != nullptr && websocket_->IsConnected() &&
-           !error_occurred_ && (session_.IsV2() ? voice_allowed_.load() : !IsTimeout());
+           !error_occurred_ && (v2_negotiated_.load() ? voice_allowed_.load() : !IsTimeout());
 }
 
 void WebsocketProtocol::CloseAudioChannel(bool send_goodbye) {
@@ -101,6 +101,7 @@ void WebsocketProtocol::CloseTransport(bool notify_audio) {
         WEBSOCKET_PROTOCOL_DISCONNECTED_EVENT | WEBSOCKET_PROTOCOL_CONTROL_EVENT);
     controls_.Reset();
     session_.Reset();
+    v2_negotiated_ = false;
     hello_seen_ = hello_echoed_ = hello_requested_ = false;
     session_id_.clear();
     if (notify_audio && was_open && on_audio_channel_closed_) {
@@ -217,8 +218,16 @@ bool WebsocketProtocol::DrainSessionControls() {
     device_session::ServerControl control;
     // Bound work even if a faulty peer floods the mailbox while draining.
     for (size_t i = 0; i < device_session::ControlInbox::kCapacity && controls_.Pop(control); ++i) {
+        const bool current_end = control.kind == device_session::ControlKind::EndRequested &&
+            session_.CanSendVoice() && control.session == session_.session() &&
+            control.conversation == session_.conversation();
         const auto effect = device_session::ApplyServerControl(session_, session_.generation(),
             control, device_session::State::Clock::now());
+        if (current_end && effect != device_session::ControlEffect::EndRequested) {
+            // The request budget is exhausted. The server already fenced
+            // voice, so reconnect rather than remain falsely Active.
+            return false;
+        }
         if (effect == device_session::ControlEffect::EndRequested) {
             StopVoice();
             if (!SendText(device_session::EncodeConversation(session_))) {
@@ -378,6 +387,7 @@ bool WebsocketProtocol::OpenTransport() {
         ReportTransportError(Lang::Strings::SERVER_ERROR);
         return false;
     }
+    v2_negotiated_ = session_.IsV2();
 
     return true;
 }

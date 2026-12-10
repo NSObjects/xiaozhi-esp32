@@ -36,7 +36,7 @@ private:
     std::shared_ptr<WebSocket> websocket_;
     int version_ = 1;
     std::shared_ptr<device_session::TransportEpoch> transport_epoch_;
-    bool audio_open_ = false;
+    std::atomic<bool> audio_open_{false};
 
     // Only the application owner mutates State or initiates a transport write.
     // The receive callback publishes hello once and copies bounded controls.
@@ -48,6 +48,7 @@ private:
     bool hello_echoed_ = false;
     bool quiet_connect_ = false;
     std::atomic<bool> voice_allowed_{false};
+    std::atomic<bool> v2_negotiated_{false};
     device_session::State::Time next_reconnect_{};
 
     bool DrainSessionControls();
