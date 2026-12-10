@@ -12,6 +12,7 @@
 #include <memory>
 #include <functional>
 #include <cstdint>
+#include <atomic>
 #include <vector>
 
 #include "protocol.h"
@@ -158,6 +159,11 @@ private:
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     bool auto_reply_pending_ = false;  // Final STT received in auto mode; main task only.
+    // Voice JSON callbacks are copied by the receive task and executed by
+    // the main task. Invalidate already queued events at channel boundaries.
+    std::atomic<uint32_t> voice_event_epoch_{0};
+    std::atomic<bool> v2_voice_open_{false};
+    void ScheduleVoiceEvent(std::function<void()>&& callback);
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 

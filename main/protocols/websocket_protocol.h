@@ -30,6 +30,7 @@ public:
     bool IsAudioChannelOpened() const override;
     void ProcessPending() override;
     void SetDeviceSessionNetworkAvailable(bool available) override;
+    bool UsesDeviceSession() const override { return v2_negotiated_.load(); }
 
 private:
     EventGroupHandle_t event_group_handle_;

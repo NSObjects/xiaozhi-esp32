@@ -22,6 +22,7 @@
 #include "audio_debugger.h"
 #include "audio_engine.h"
 #include "fixed_queue.h"
+#include "conversation_audio_fence.h"
 #include "ogg_demuxer.h"
 #include "protocol.h"
 
@@ -101,6 +102,7 @@ struct AudioTask {
     uint32_t timestamp = 0;
     uint32_t playback_id = 0;
     uint32_t media_position_ms = 0;
+    uint64_t capture_generation = 0;
 };
 
 struct DebugStatistics {
@@ -147,6 +149,8 @@ public:
     void PlaySound(const std::string_view& sound);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
+    // Called at explicit conversation boundaries, not listen/stop or abort.
+    void ResetConversationAudio(bool capture_enabled);
     void SetModelsList(srmodel_list_t* models_list);
 
 private:
@@ -195,6 +199,7 @@ private:
     bool output_in_flight_ = false;
     bool playback_drained_notified_ = true;
     uint32_t playback_generation_ = 0;
+    ConversationAudioFence capture_fence_;
     // For server AEC
     FixedQueue<uint32_t, MAX_TIMESTAMPS_IN_QUEUE> timestamp_queue_;
 

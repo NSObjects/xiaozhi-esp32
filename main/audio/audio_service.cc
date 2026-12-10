@@ -180,6 +180,9 @@ void AudioService::Stop() {
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         ++playback_generation_;
+        capture_fence_.Reset(capture_fence_.enabled());
+        audio_send_queue_.clear();
+        timestamp_queue_.clear();
         audio_encode_queue_.clear();
         audio_decode_queue_.clear();
         audio_playback_queue_.clear();
@@ -335,6 +338,7 @@ void AudioService::AudioOutputTask() {
         auto task = std::move(audio_playback_queue_.front());
         audio_playback_queue_.pop_front();
         output_in_flight_ = true;
+        [[maybe_unused]] const uint32_t generation = playback_generation_;
         audio_queue_cv_.notify_all();
         lock.unlock();
 
@@ -358,7 +362,7 @@ void AudioService::AudioOutputTask() {
         lock.lock();
 #if CONFIG_USE_SERVER_AEC
         /* Record the timestamp for server AEC */
-        if (task.timestamp > 0) {
+        if (task.timestamp > 0 && generation == playback_generation_) {
             if (timestamp_queue_.full()) {
                 timestamp_queue_.pop_front();
             }
@@ -490,16 +494,21 @@ void AudioService::OpusCodecTask() {
                     packet->payload.resize(out.encoded_bytes);
 
                     if (task.type == kAudioTaskTypeEncodeToSendQueue) {
+                        bool queued = false;
                         {
                             std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
-                            /* Never let a full send queue stall encoding: stale realtime
-                             * audio is useless to the server, so drop the oldest packet. */
-                            if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
-                                audio_send_queue_.pop_front();
+                            // Encoding runs outside the queue lock. An end/new
+                            // conversation may have invalidated this PCM.
+                            if (capture_fence_.Accept(task.capture_generation) && !service_stopped_.load()) {
+                                /* Never let a full send queue stall encoding: stale realtime
+                                 * audio is useless to the server, so drop the oldest packet. */
+                                if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
+                                    audio_send_queue_.pop_front();
+                                }
+                                queued = audio_send_queue_.push_back(std::move(packet));
                             }
-                            audio_send_queue_.push_back(std::move(packet));
                         }
-                        if (callbacks_.on_send_queue_available) {
+                        if (queued && callbacks_.on_send_queue_available) {
                             callbacks_.on_send_queue_available();
                         }
                     } else if (task.type == kAudioTaskTypeEncodeToTestingQueue) {
@@ -576,6 +585,15 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
         /* Push the task to the encode queue */
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
 
+        if (service_stopped_.load()) {
+            return;
+        }
+        if (type == kAudioTaskTypeEncodeToSendQueue) {
+            if (!capture_fence_.enabled()) {
+                return;
+            }
+            task.capture_generation = capture_fence_.generation();
+        }
         /* If the task is to send queue, we need to set the timestamp */
         if (type == kAudioTaskTypeEncodeToSendQueue && !timestamp_queue_.empty()) {
             task.timestamp = timestamp_queue_.front();
@@ -797,6 +815,25 @@ bool AudioService::IsIdle() {
 bool AudioService::IsPlaybackIdle() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     return IsPlaybackDrainedLocked();
+}
+
+void AudioService::ResetConversationAudio(bool capture_enabled) {
+    // Closing the queue gate precedes disabling the audio engine, so any
+    // output produced during shutdown cannot enter the next conversation.
+    {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        capture_fence_.Reset(false);
+        audio_send_queue_.clear();
+        audio_encode_queue_.clear();
+        timestamp_queue_.clear();
+        audio_queue_cv_.notify_all();
+    }
+    EnableVoiceProcessing(false);
+    ResetDecoder();
+    if (capture_enabled) {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        capture_fence_.Reset(true);
+    }
 }
 
 void AudioService::ResetDecoder() {

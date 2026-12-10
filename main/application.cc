@@ -597,6 +597,12 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
+        ++voice_event_epoch_;
+        const bool v2 = protocol_->UsesDeviceSession();
+        v2_voice_open_ = v2;
+        if (v2) {
+            audio_service_.ResetConversationAudio(true);
+        }
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
             ESP_LOGW(TAG,
@@ -607,8 +613,20 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelClosed([this, &board]() {
+        const auto epoch = ++voice_event_epoch_;
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
-        Schedule([this]() {
+        if (v2_voice_open_.exchange(false)) {
+            // V2 closes only on the main owner. Clear queues before the
+            // next start, even if the socket itself remains connected.
+            audio_service_.ResetConversationAudio(false);
+            auto_reply_pending_ = false;
+            pending_listening_start_ = false;
+            SetDeviceState(kDeviceStateIdle);
+        }
+        Schedule([this, epoch]() {
+            if (voice_event_epoch_.load() != epoch) {
+                return;
+            }
             auto_reply_pending_ = false;
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
@@ -662,13 +680,13 @@ void Application::InitializeProtocol() {
                 return;
             }
             if (strcmp(state->valuestring, "start") == 0) {
-                Schedule([this]() {
+                ScheduleVoiceEvent([this]() {
                     auto_reply_pending_ = false;
                     aborted_ = false;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
-                Schedule([this]() { HandleTtsStop(); });
+                ScheduleVoiceEvent([this]() { HandleTtsStop(); });
             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
                 auto text = cJSON_GetObjectItem(root, "text");
                 if (cJSON_IsString(text)) {
@@ -678,7 +696,7 @@ void Application::InitializeProtocol() {
                         glyphs.clear();
                     }
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
-                    Schedule([display, message = std::string(text->valuestring),
+                    ScheduleVoiceEvent([display, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("assistant", message.c_str());
@@ -694,7 +712,7 @@ void Application::InitializeProtocol() {
                     glyphs.clear();
                 }
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
-                Schedule([this, display, message = std::string(text->valuestring),
+                ScheduleVoiceEvent([this, display, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
                     auto_reply_pending_ = GetDeviceState() == kDeviceStateListening &&
                                           listening_mode_ == kListeningModeAutoStop;
@@ -705,7 +723,7 @@ void Application::InitializeProtocol() {
         } else if (strcmp(type->valuestring, "llm") == 0) {
             auto emotion = cJSON_GetObjectItem(root, "emotion");
             if (cJSON_IsString(emotion)) {
-                Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
+                ScheduleVoiceEvent([display, emotion_str = std::string(emotion->valuestring)]() {
                     display->SetEmotion(emotion_str.c_str());
                 });
             }
@@ -1297,6 +1315,15 @@ void Application::HandleNotificationFinished(uint32_t playback_id, bool success)
     StopNotification();
 }
 
+void Application::ScheduleVoiceEvent(std::function<void()>&& callback) {
+    const auto epoch = voice_event_epoch_.load();
+    Schedule([this, epoch, callback = std::move(callback)]() {
+        if (voice_event_epoch_.load() == epoch) {
+            callback();
+        }
+    });
+}
+
 void Application::Schedule(std::function<void()>&& callback) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1503,6 +1530,8 @@ void Application::ResetProtocol() {
         if (protocol_ && protocol_->IsAudioChannelOpened()) {
             protocol_->CloseAudioChannel();
         }
+        // Retire queued voice events even when the transport is already idle.
+        ++voice_event_epoch_;
         // Reset protocol
         protocol_.reset();
     });

@@ -14,6 +14,9 @@ on:
       - 'main/protocols/device_session_wire.h'
       - 'main/protocols/device_session_transport.h'
       - 'main/protocols/device_session_control.h'
+      - 'main/audio/conversation_audio_fence.h'
+      - 'main/audio/audio_service.*'
+      - 'scripts/tests/test_conversation_audio_fence.py'
       - 'scripts/tests/test_device_session_inbox.py'
       - 'scripts/tests/test_device_session_transport.py'
       - 'scripts/tests/test_device_session_wire.py'
@@ -34,6 +37,9 @@ on:
       - 'main/protocols/device_session_wire.h'
       - 'main/protocols/device_session_transport.h'
       - 'main/protocols/device_session_control.h'
+      - 'main/audio/conversation_audio_fence.h'
+      - 'main/audio/audio_service.*'
+      - 'scripts/tests/test_conversation_audio_fence.py'
       - 'scripts/tests/test_device_session_inbox.py'
       - 'scripts/tests/test_device_session_transport.py'
       - 'scripts/tests/test_device_session_wire.py'
@@ -87,3 +93,7 @@ jobs:
         env:
           CXX: g++
         run: python3 -B -m unittest discover -s scripts/tests -p test_device_session_inbox.py -v
+      - name: Test conversation audio generation (required)
+        env:
+          CXX: g++
+        run: python3 -B -m unittest discover -s scripts/tests -p test_conversation_audio_fence.py -v

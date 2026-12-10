@@ -124,6 +124,7 @@ struct Protocol {
     virtual bool IsAudioChannelOpened() const = 0;
     virtual void ProcessPending() {}
     virtual void SetDeviceSessionNetworkAvailable(bool) {}
+    virtual bool UsesDeviceSession() const { return false; }
     virtual bool SendText(const std::string&) = 0;
     bool error_occurred_ = false;
     std::string session_id_;
