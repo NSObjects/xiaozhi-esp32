@@ -66,6 +66,9 @@ public:
     virtual bool SendAudio(std::unique_ptr<AudioStreamPacket> packet) = 0;
     // Called in the existing application/network-send context, never a timer callback.
     virtual void ProcessPending() {}
+    // Called by the application owner after activation and on network changes.
+    // Legacy protocols keep their existing on-demand connection semantics.
+    virtual void SetDeviceSessionNetworkAvailable(bool available) { (void)available; }
     virtual void SendWakeWordDetected(const std::string& wake_word);
     virtual void SendStartListening(ListeningMode mode);
     virtual void SendStopListening();
