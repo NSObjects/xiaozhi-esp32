@@ -111,6 +111,21 @@ struct DebugStatistics {
     uint32_t encode_drop_count = 0;
 };
 
+// Boot-lifetime counters for all audio sources (including local prompts).
+// Snapshot under the audio queue lock; these counters do not control playback.
+struct PlaybackDiagnostics {
+    uint32_t decode_failures = 0;
+    uint32_t stale_decodes = 0;
+    uint32_t reset_decode_discarded = 0;
+    uint32_t reset_pcm_discarded = 0;
+    uint32_t output_calls_completed = 0;
+    size_t decode_queue_high_water = 0;
+    size_t decode_pending = 0;
+    size_t pcm_pending = 0;
+    bool decode_in_flight = false;
+    bool output_in_flight = false;
+};
+
 class AudioService {
 public:
     AudioService();
@@ -126,6 +141,7 @@ public:
     bool IsVoiceDetected() const { return voice_detected_; }
     bool IsIdle();
     bool IsPlaybackIdle();
+    PlaybackDiagnostics GetPlaybackDiagnostics();
     bool IsWakeWordRunning() const {
         return xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING;
     }
@@ -191,6 +207,7 @@ private:
         audio_testing_queue_;
     FixedQueue<AudioTask, MAX_ENCODE_TASKS_IN_QUEUE> audio_encode_queue_;
     FixedQueue<AudioTask, MAX_PLAYBACK_TASKS_IN_QUEUE> audio_playback_queue_;
+    PlaybackDiagnostics playback_diagnostics_;
     bool decode_in_flight_ = false;
     bool output_in_flight_ = false;
     bool playback_drained_notified_ = true;
