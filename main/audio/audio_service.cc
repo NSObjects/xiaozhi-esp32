@@ -312,8 +312,14 @@ void AudioService::AudioInputTask() {
         if (bits & (AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING)) {
             int samples = 160;  // 10ms
             std::vector<int16_t> data;
+            const auto generation = input_generation_.load();
             if (ReadAudioData(data, 16000, samples)) {
-                audio_engine_->Feed(std::move(data));
+                std::lock_guard<std::mutex> lock(input_feed_mutex_);
+                if (generation == input_generation_ &&
+                    (xEventGroupGetBits(event_group_) &
+                     (AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING))) {
+                    audio_engine_->Feed(std::move(data));
+                }
                 continue;
             }
         }
@@ -468,6 +474,7 @@ void AudioService::OpusCodecTask() {
         if (!audio_encode_queue_.empty()) {
             auto task = std::move(audio_encode_queue_.front());
             audio_encode_queue_.pop_front();
+            encode_in_flight_ = true;
             audio_queue_cv_.notify_all();
             lock.unlock();
 
@@ -527,6 +534,8 @@ void AudioService::OpusCodecTask() {
                          task.pcm.size(), encoder_frame_size_);
             }
             lock.lock();
+            encode_in_flight_ = false;
+            audio_queue_cv_.notify_all();
         }
     }
 
@@ -721,6 +730,8 @@ void AudioService::ReleaseWakeWordResources() {
 void AudioService::EnableVoiceProcessing(bool enable) {
     ESP_LOGD(TAG, "%s voice processing", enable ? "Enabling" : "Disabling");
 
+    std::lock_guard<std::mutex> lock(input_feed_mutex_);
+    ++input_generation_;
     if (enable) {
         if (!InitializeAudioEngine()) {
             return;
@@ -805,6 +816,13 @@ bool AudioService::IsIdle() {
 bool AudioService::IsPlaybackIdle() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     return IsPlaybackDrainedLocked();
+}
+
+bool AudioService::WaitForVoiceEncoding(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+    return audio_queue_cv_.wait_for(lock, timeout, [this]() {
+        return audio_encode_queue_.empty() && !encode_in_flight_;
+    });
 }
 
 void AudioService::ResetVoiceUplink(bool enabled) {

@@ -1001,6 +1001,11 @@ void Application::HandleStopListeningEvent() {
             // Stop capture, flush available encoded packets, retain the
             // conversation until terminal reply and playback drain.
             audio_service_.EnableVoiceProcessing(false);
+            // The producer is now fenced; let complete PCM frames already
+            // queued or encoding finish, but never stall the owner indefinitely.
+            if (!audio_service_.WaitForVoiceEncoding(std::chrono::milliseconds(200))) {
+                ESP_LOGW(TAG, "Voice encoder drain timed out");
+            }
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
                 if (!protocol_->SendAudio(std::move(packet))) {
                     protocol_->CloseAudioChannel();

@@ -256,9 +256,15 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
 }
 
 void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
-    EventBits_t bits = xEventGroupGetBits(event_group_);
+    EventBits_t bits;
+    uint32_t voice_generation;
+    {
+        std::lock_guard<std::mutex> lock(voice_output_mutex_);
+        bits = xEventGroupGetBits(event_group_);
+        voice_generation = voice_generation_;
+    }
     if ((bits & kVoiceProcessingEnabled) && !kUseAfeForVoiceProcessing) {
-        OutputRawAudio(data);
+        OutputRawAudio(data, voice_generation);
     }
     if (afe_data_ == nullptr || (bits & kAfeActive) == 0) {
         return;
@@ -298,6 +304,19 @@ void AfeAudioEngine::EnableWakeWordDetection(bool enable) {
 }
 
 void AfeAudioEngine::EnableVoiceProcessing(bool enable) {
+    std::lock_guard<std::mutex> lock(voice_output_mutex_);
+    const bool was_enabled = IsVoiceProcessingEnabled();
+    if (was_enabled != enable) {
+        ++voice_generation_;
+        output_buffer_.clear();
+        output_reset_pending_ = false;
+        // WakeNet may keep AFE active while voice is stopped. The fetch
+        // owner still has to discard previous capture data in that case.
+        if (afe_data_ != nullptr && kUseAfeForVoiceProcessing) {
+            reset_pending_ = true;
+            control_generation_.fetch_add(1);
+        }
+    }
     if (enable) {
         xEventGroupSetBits(event_group_, kVoiceProcessingEnabled);
     } else {
@@ -425,7 +444,18 @@ void AfeAudioEngine::ProcessingTask() {
             // so they are applied here, in the task that owns the fetch side.
             ApplyAfeControls();
         }
-        const uint32_t generation = control_generation_.load();
+        uint32_t voice_generation;
+        uint32_t generation;
+        {
+            std::lock_guard<std::mutex> lock(voice_output_mutex_);
+            // A voice transition between ApplyPendingReset and this point
+            // must be handled before another fetch is started.
+            if (reset_pending_.load()) {
+                continue;
+            }
+            voice_generation = voice_generation_;
+            generation = control_generation_.load();
+        }
         auto* result = afe_iface_->fetch_with_delay(afe_data_, portMAX_DELAY);
         if (generation != control_generation_.load() ||
             (xEventGroupGetBits(event_group_) & kAfeActive) == 0) {
@@ -446,7 +476,7 @@ void AfeAudioEngine::ProcessingTask() {
             HandleWakeWordResult(result);
         }
         if (kUseAfeForVoiceProcessing && (bits & kVoiceProcessingEnabled)) {
-            HandleVoiceResult(result);
+            HandleVoiceResult(result, voice_generation);
         }
     }
 }
@@ -480,7 +510,11 @@ void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
     }
 }
 
-void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
+void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result, uint32_t generation) {
+    std::lock_guard<std::mutex> lock(voice_output_mutex_);
+    if (generation != voice_generation_ || !IsVoiceProcessingEnabled()) {
+        return;
+    }
     if (output_reset_pending_.exchange(false)) {
         output_buffer_.clear();
     }
@@ -512,8 +546,10 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
     }
 }
 
-void AfeAudioEngine::OutputRawAudio(const std::vector<int16_t>& data) {
-    if (!output_callback_ || codec_ == nullptr) {
+void AfeAudioEngine::OutputRawAudio(const std::vector<int16_t>& data, uint32_t generation) {
+    std::lock_guard<std::mutex> lock(voice_output_mutex_);
+    if (generation != voice_generation_ || !IsVoiceProcessingEnabled() ||
+        !output_callback_ || codec_ == nullptr) {
         return;
     }
     if (output_reset_pending_.exchange(false)) {

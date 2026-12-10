@@ -54,6 +54,7 @@ private:
     int frame_samples_ = 0;
     std::vector<int16_t> output_buffer_;
     std::mutex output_mutex_;
+    std::atomic<uint32_t> voice_generation_{0};
     mutable std::mutex wake_word_mutex_;
 
     std::function<void(const std::string&)> wake_word_detected_callback_;
@@ -62,7 +63,7 @@ private:
     std::string empty_wake_word_;
 
     bool CreateWakeWordLocked();
-    void OutputRawAudio(const std::vector<int16_t>& data);
+    void OutputRawAudio(const std::vector<int16_t>& data, uint32_t generation);
 };
 
 #endif

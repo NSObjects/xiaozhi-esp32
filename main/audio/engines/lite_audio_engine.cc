@@ -33,6 +33,7 @@ bool LiteAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmod
 }
 
 void LiteAudioEngine::Feed(std::vector<int16_t>&& data) {
+    const auto generation = voice_generation_.load();
     {
         std::lock_guard<std::mutex> lock(wake_word_mutex_);
         if (wake_word_enabled_ && wake_word_) {
@@ -40,7 +41,7 @@ void LiteAudioEngine::Feed(std::vector<int16_t>&& data) {
         }
     }
     if (voice_processing_enabled_) {
-        OutputRawAudio(data);
+        OutputRawAudio(data, generation);
     }
 }
 
@@ -60,9 +61,9 @@ void LiteAudioEngine::EnableWakeWordDetection(bool enable) {
 }
 
 void LiteAudioEngine::EnableVoiceProcessing(bool enable) {
-    voice_processing_enabled_ = enable;
-    if (!enable) {
-        std::lock_guard<std::mutex> lock(output_mutex_);
+    std::lock_guard<std::mutex> lock(output_mutex_);
+    if (voice_processing_enabled_.exchange(enable) != enable) {
+        ++voice_generation_;
         output_buffer_.clear();
     }
 }
@@ -165,12 +166,15 @@ bool LiteAudioEngine::CreateWakeWordLocked() {
     return true;
 }
 
-void LiteAudioEngine::OutputRawAudio(const std::vector<int16_t>& data) {
+void LiteAudioEngine::OutputRawAudio(const std::vector<int16_t>& data, uint32_t generation) {
     if (!output_callback_ || codec_ == nullptr) {
         return;
     }
 
     std::lock_guard<std::mutex> lock(output_mutex_);
+    if (!voice_processing_enabled_ || generation != voice_generation_) {
+        return;
+    }
     const size_t channels = codec_->input_channels();
     if (channels <= 1) {
         output_buffer_.insert(output_buffer_.end(), data.begin(), data.end());

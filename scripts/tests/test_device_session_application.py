@@ -50,11 +50,14 @@ struct AudioService {
     std::condition_variable audio_queue_cv_;
     uint32_t uplink_generation_ = 0;
     bool uplink_enabled_ = true;
+    bool encode_in_flight_ = false;
     std::deque<int> audio_encode_queue_, audio_send_queue_, timestamp_queue_;
     void ResetVoiceUplink(bool enabled);
+    bool WaitForVoiceEncoding(std::chrono::milliseconds timeout);
 };
 ''' + definition(application, "void Application::ScheduleVoice(") + "\n" + definition(
-            audio, "void AudioService::ResetVoiceUplink(") + r'''
+            audio, "void AudioService::ResetVoiceUplink(") + "\n" + definition(
+            audio, "bool AudioService::WaitForVoiceEncoding(") + r'''
 int main() {
     Application app;
     int calls = 0;
@@ -88,6 +91,14 @@ int main() {
     auto stopped = audio.uplink_generation_;
     audio.ResetVoiceUplink(true);
     assert(audio.uplink_enabled_ && audio.uplink_generation_ != stopped);
+    assert(audio.WaitForVoiceEncoding(std::chrono::milliseconds(0)));
+    audio.encode_in_flight_ = true;
+    assert(!audio.WaitForVoiceEncoding(std::chrono::milliseconds(0)));
+    audio.encode_in_flight_ = false;
+    audio.audio_encode_queue_.push_back(4);
+    assert(!audio.WaitForVoiceEncoding(std::chrono::milliseconds(0)));
+    audio.ResetVoiceUplink(false);
+    assert(audio.WaitForVoiceEncoding(std::chrono::milliseconds(0)));
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:
