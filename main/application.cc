@@ -591,8 +591,11 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
-        if (GetDeviceState() == kDeviceStateSpeaking) {
-            audio_service_.PushPacketToDecodeQueue(std::move(packet));
+        downlink_received_.fetch_add(1, std::memory_order_relaxed);
+        if (GetDeviceState() != kDeviceStateSpeaking) {
+            downlink_state_dropped_.fetch_add(1, std::memory_order_relaxed);
+        } else if (!audio_service_.PushPacketToDecodeQueue(std::move(packet))) {
+            downlink_queue_rejected_.fetch_add(1, std::memory_order_relaxed);
         }
     });
 
@@ -609,6 +612,7 @@ void Application::InitializeProtocol() {
     protocol_->OnAudioChannelClosed([this, &board]() {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         Schedule([this]() {
+            LogPlaybackDiagnostics("channel_closed");
             auto_reply_pending_ = false;
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
@@ -1181,6 +1185,8 @@ void Application::StartListeningAudio() {
     }
 
     // Send the start listening command
+    ESP_LOGI(TAG, "Voice listening mode=%d aec_mode=%d (AEC: 0=off, 1=device, 2=server)",
+             static_cast<int>(listening_mode_), static_cast<int>(aec_mode_));
     auto_reply_pending_ = false;
     protocol_->SendStartListening(listening_mode_);
     audio_service_.EnableVoiceProcessing(true);
@@ -1194,11 +1200,35 @@ void Application::StartListeningAudio() {
     }
 }
 
+// Log snapshots only at lifecycle boundaries, not on the audio or network hot path.
+// Network counters are independent relaxed snapshots; audio counters include local
+// sounds and are not a device playback acknowledgement.
+void Application::LogPlaybackDiagnostics(const char* reason) {
+    const auto snapshot = audio_service_.GetPlaybackDiagnostics();
+    ESP_LOGI(TAG, "Voice downlink (%s): received=%lu state_dropped=%lu queue_rejected=%lu",
+             reason, static_cast<unsigned long>(downlink_received_.load(std::memory_order_relaxed)),
+             static_cast<unsigned long>(downlink_state_dropped_.load(std::memory_order_relaxed)),
+             static_cast<unsigned long>(downlink_queue_rejected_.load(std::memory_order_relaxed)));
+    ESP_LOGI(TAG,
+             "Audio playback (%s, all sources): decode_failures=%lu stale_decodes=%lu "
+             "reset_decode_discarded=%lu reset_pcm_discarded=%lu output_calls_completed=%lu "
+             "decode_high_water=%u decode_pending=%u pcm_pending=%u decoding=%d outputting=%d",
+             reason, static_cast<unsigned long>(snapshot.decode_failures),
+             static_cast<unsigned long>(snapshot.stale_decodes),
+             static_cast<unsigned long>(snapshot.reset_decode_discarded),
+             static_cast<unsigned long>(snapshot.reset_pcm_discarded),
+             static_cast<unsigned long>(snapshot.output_calls_completed),
+             static_cast<unsigned>(snapshot.decode_queue_high_water),
+             static_cast<unsigned>(snapshot.decode_pending), static_cast<unsigned>(snapshot.pcm_pending),
+             static_cast<int>(snapshot.decode_in_flight), static_cast<int>(snapshot.output_in_flight));
+}
+
 // A control-only reply has no tts/start. In auto mode, the device is
 // still Listening, but the server has completed the previous capture.
 // A final STT marks that specific reply; an unsolicited or duplicate stop
 // must not start another capture. Manual and realtime modes are unchanged.
 void Application::HandleTtsStop() {
+    LogPlaybackDiagnostics("tts_stop");
     const bool had_auto_reply = auto_reply_pending_;
     auto_reply_pending_ = false;
     const auto state = GetDeviceState();
