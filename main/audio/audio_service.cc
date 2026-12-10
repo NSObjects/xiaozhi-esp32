@@ -183,6 +183,7 @@ void AudioService::Stop() {
         ++uplink_generation_;
         audio_encode_queue_.clear();
         audio_send_queue_.clear();
+        timestamp_queue_.clear();
         audio_decode_queue_.clear();
         audio_playback_queue_.clear();
         audio_testing_queue_.clear();
@@ -343,6 +344,7 @@ void AudioService::AudioOutputTask() {
         auto task = std::move(audio_playback_queue_.front());
         audio_playback_queue_.pop_front();
         output_in_flight_ = true;
+        [[maybe_unused]] const auto generation = playback_generation_;
         audio_queue_cv_.notify_all();
         lock.unlock();
 
@@ -366,7 +368,7 @@ void AudioService::AudioOutputTask() {
         lock.lock();
 #if CONFIG_USE_SERVER_AEC
         /* Record the timestamp for server AEC */
-        if (task.timestamp > 0) {
+        if (task.timestamp > 0 && generation == playback_generation_) {
             if (timestamp_queue_.full()) {
                 timestamp_queue_.pop_front();
             }
@@ -502,7 +504,7 @@ void AudioService::OpusCodecTask() {
                         bool queued = false;
                         {
                             std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
-                            if (uplink_enabled_ && task.uplink_generation == uplink_generation_) {
+                            if (uplink_enabled_ && task.uplink_generation == uplink_generation_ && !service_stopped_.load()) {
                                 if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
                                     audio_send_queue_.pop_front();
                                 }

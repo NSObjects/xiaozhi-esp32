@@ -639,8 +639,8 @@ void Application::InitializeProtocol() {
             ++voice_generation_;
             manual_reply_pending_ = manual_end_after_drain_ = false;
             pending_listening_start_ = auto_reply_pending_ = false;
-            audio_service_.EnableVoiceProcessing(false);
             audio_service_.ResetVoiceUplink(false);
+            audio_service_.EnableVoiceProcessing(false);
             audio_service_.ResetDecoder();
             SetDeviceState(kDeviceStateIdle);
             return;
@@ -995,7 +995,7 @@ void Application::HandleStopListeningEvent() {
         return;
     } else if (state == kDeviceStateListening) {
         if (protocol_ && session_voice_ && listening_mode_ == kListeningModeManualStop) {
-            if (manual_reply_pending_) {
+            if (manual_reply_pending_ || manual_end_after_drain_) {
                 return;
             }
             // Stop capture, flush available encoded packets, retain the
@@ -1636,6 +1636,7 @@ void Application::ResetProtocol() {
         if (protocol_ready_ && protocol_) {
             protocol_->SetDeviceSessionNetworkAvailable(false);
         }
+        ++voice_generation_;
         protocol_ready_ = false;
         protocol_.reset();
     });

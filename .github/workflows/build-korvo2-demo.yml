@@ -30,7 +30,7 @@ jobs:
         shell: bash
         run: |
           source "$IDF_PATH/export.sh"
-          python scripts/build.py esp32s3-korvo2-v3 --name esp32s3-korvo2-v3
+          python scripts/build.py espressif/esp32-s3-korvo-2-v3.0 --name esp32s3-korvo2-v3 --language zh-CN
       - uses: actions/upload-artifact@v7
         with:
           name: xiaozhi_korvo2_wifi_${{ github.sha }}
