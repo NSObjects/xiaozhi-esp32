@@ -211,6 +211,9 @@ void Application::Run() {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
 
         if (bits & MAIN_EVENT_ERROR) {
+            if (protocol_ready_ && protocol_ && session_voice_) {
+                protocol_->CloseAudioChannel();
+            }
             if (GetDeviceState() == kDeviceStateNotifying) {
                 StopNotification();
             }
@@ -614,8 +617,8 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
+        ++voice_generation_;
         if (protocol_->UsesDeviceSessionV2()) {
-            ++voice_generation_;
             session_voice_ = true;
             manual_reply_pending_ = manual_end_after_drain_ = false;
         }
@@ -642,7 +645,11 @@ void Application::InitializeProtocol() {
             SetDeviceState(kDeviceStateIdle);
             return;
         }
-        Schedule([this]() {
+        const auto generation = ++voice_generation_;
+        Schedule([this, generation]() {
+            if (voice_generation_.load() != generation) {
+                return;
+            }
             auto_reply_pending_ = false;
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
@@ -794,13 +801,10 @@ void Application::InitializeProtocol() {
 }
 
 void Application::ScheduleVoice(std::function<void()>&& callback) {
-    if (!session_voice_) {
-        Schedule(std::move(callback));
-        return;
-    }
     const auto generation = voice_generation_.load();
-    Schedule([this, generation, callback = std::move(callback)]() {
-        if (session_voice_ && voice_generation_.load() == generation) {
+    const bool v2 = session_voice_.load();
+    Schedule([this, generation, v2, callback = std::move(callback)]() {
+        if (voice_generation_.load() == generation && (!v2 || session_voice_)) {
             callback();
         }
     });
@@ -962,6 +966,10 @@ void Application::HandleStartListeningEvent() {
         return;
     }
 
+    if (session_voice_ && (manual_reply_pending_ || manual_end_after_drain_)) {
+        FinishManualConversation();
+        state = GetDeviceState();
+    }
     if (state == kDeviceStateIdle) {
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
@@ -1005,6 +1013,12 @@ void Application::HandleStopListeningEvent() {
             protocol_->SendStopListening();
             return;
         }
+        if (protocol_ && session_voice_) {
+            // Explicitly leaving a continuous conversation is an end,
+            // not another capture stop with an orphaned active session.
+            protocol_->CloseAudioChannel();
+            return;
+        }
         if (protocol_) {
             protocol_->SendStopListening();
         }
@@ -1021,6 +1035,11 @@ void Application::HandleWakeWordDetectedEvent() {
     auto wake_word = audio_service_.GetLastWakeWord();
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
 
+    if (session_voice_ && (manual_reply_pending_ || manual_end_after_drain_)) {
+        FinishManualConversation();
+        BeginWakeWordInvoke(wake_word);
+        return;
+    }
     if (state == kDeviceStateIdle) {
         BeginWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateNotifying) {
