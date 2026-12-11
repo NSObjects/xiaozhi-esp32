@@ -6,6 +6,7 @@
 #include <freertos/task.h>
 #include <esp_timer.h>
 
+#include <atomic>
 #include <string>
 #include <mutex>
 #include <deque>
@@ -144,6 +145,10 @@ private:
     std::string last_error_message_;
     std::string startup_wake_word_hint_message_;
     AudioService audio_service_;
+    // Network receive task updates these; the main task logs snapshots.
+    std::atomic<uint32_t> downlink_received_{0};
+    std::atomic<uint32_t> downlink_state_dropped_{0};
+    std::atomic<uint32_t> downlink_queue_rejected_{0};
     NotifyPlayer notify_player_;
     uint32_t notification_playback_id_ = 0;
     std::unique_ptr<Ota> ota_;
@@ -176,6 +181,7 @@ private:
     void ContinueWakeWordInvoke(const std::string& wake_word);
     void StartListeningAudio();
     void HandleTtsStop();
+    void LogPlaybackDiagnostics(const char* reason);
     void ConfigureWakeWordForListening();
     void ShowStartupWakeWordHint();
     void HideStartupWakeWordHint();

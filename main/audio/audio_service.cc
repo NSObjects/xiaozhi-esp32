@@ -356,6 +356,7 @@ void AudioService::AudioOutputTask() {
 
         bool notify_drained = false;
         lock.lock();
+        ++playback_diagnostics_.output_calls_completed;
 #if CONFIG_USE_SERVER_AEC
         /* Record the timestamp for server AEC */
         if (task.timestamp > 0) {
@@ -451,6 +452,10 @@ void AudioService::OpusCodecTask() {
             lock.lock();
             if (decoded && generation == playback_generation_ && !service_stopped_.load()) {
                 audio_playback_queue_.push_back(std::move(task));
+            } else if (!decoded) {
+                ++playback_diagnostics_.decode_failures;
+            } else {
+                ++playback_diagnostics_.stale_decodes;
             }
             decode_in_flight_ = false;
             debug_statistics_.decode_count++;
@@ -624,6 +629,9 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
     }
     playback_drained_notified_ = false;
     audio_decode_queue_.push_back(std::move(packet));
+    if (audio_decode_queue_.size() > playback_diagnostics_.decode_queue_high_water) {
+        playback_diagnostics_.decode_queue_high_water = audio_decode_queue_.size();
+    }
     audio_queue_cv_.notify_all();
     return true;
 }
@@ -799,6 +807,16 @@ bool AudioService::IsPlaybackIdle() {
     return IsPlaybackDrainedLocked();
 }
 
+PlaybackDiagnostics AudioService::GetPlaybackDiagnostics() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    auto snapshot = playback_diagnostics_;
+    snapshot.decode_pending = audio_decode_queue_.size();
+    snapshot.pcm_pending = audio_playback_queue_.size();
+    snapshot.decode_in_flight = decode_in_flight_;
+    snapshot.output_in_flight = output_in_flight_;
+    return snapshot;
+}
+
 void AudioService::ResetDecoder() {
     bool notify_drained = false;
     {
@@ -809,6 +827,8 @@ void AudioService::ResetDecoder() {
             esp_opus_dec_reset(opus_decoder_);
         }
         decoder_lock.unlock();
+        playback_diagnostics_.reset_decode_discarded += audio_decode_queue_.size();
+        playback_diagnostics_.reset_pcm_discarded += audio_playback_queue_.size();
         timestamp_queue_.clear();
         audio_decode_queue_.clear();
         audio_playback_queue_.clear();
