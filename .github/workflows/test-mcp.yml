@@ -12,6 +12,8 @@ on:
       - 'main/protocols/websocket_protocol.*'
       - 'main/protocols/device_session_state.h'
       - 'main/protocols/device_session_wire.h'
+      - 'main/protocols/device_session_transport.h'
+      - 'scripts/tests/test_device_session_transport.py'
       - 'scripts/tests/test_device_session_wire.py'
       - 'scripts/tests/test_device_session_state.py'
       - 'main/protocols/mqtt_protocol.*'
@@ -28,6 +30,8 @@ on:
       - 'main/protocols/websocket_protocol.*'
       - 'main/protocols/device_session_state.h'
       - 'main/protocols/device_session_wire.h'
+      - 'main/protocols/device_session_transport.h'
+      - 'scripts/tests/test_device_session_transport.py'
       - 'scripts/tests/test_device_session_wire.py'
       - 'scripts/tests/test_device_session_state.py'
       - 'main/protocols/mqtt_protocol.*'
@@ -71,3 +75,7 @@ jobs:
           CXX: g++
           DEVICE_SESSION_WIRE_REQUIRED: '1'
         run: python3 -B -m unittest discover -s scripts/tests -p test_device_session_wire.py -v
+      - name: Test transport callback epoch (required)
+        env:
+          CXX: g++
+        run: python3 -B -m unittest discover -s scripts/tests -p test_device_session_transport.py -v

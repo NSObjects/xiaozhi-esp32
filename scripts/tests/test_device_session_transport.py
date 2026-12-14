@@ -1,0 +1,280 @@
+"""Compile the real transport epoch and exercise close/disconnect fencing."""
+import os
+import pathlib
+import shlex
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from test_startup_wake_word_hint import definition
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+class DeviceSessionTransportTests(unittest.TestCase):
+    def test_transport_epoch(self):
+        compiler = shlex.split(os.environ.get("CXX", "c++"))
+        if not compiler or not shutil.which(compiler[0]):
+            self.fail("transport epoch requires a host C++ compiler")
+        driver = r'''
+#include "device_session_transport.h"
+#include <atomic>
+#include <cassert>
+#include <future>
+#include <memory>
+#include <thread>
+using namespace device_session;
+using namespace std::chrono_literals;
+
+int main() {
+    auto old = std::make_shared<TransportEpoch>();
+    int callbacks = 0;
+    assert(old->Run([&] { ++callbacks; }));
+    assert(old->MarkDisconnected([&] { ++callbacks; }));
+    assert(!old->MarkDisconnected([&] { ++callbacks; }));
+    assert(!old->Run([&] { ++callbacks; }));
+    assert(old->Disconnected() && !old->Live() && callbacks == 2);
+    old->Close();
+    auto fresh = std::make_shared<TransportEpoch>();
+    assert(!old->Run([&] { ++callbacks; }));
+    assert(fresh->Run([&] { ++callbacks; }));
+    assert(callbacks == 3 && fresh->Live());
+    std::promise<void> entered, release, closing;
+    auto entered_future = entered.get_future();
+    auto release_future = release.get_future();
+    auto closing_future = closing.get_future();
+    std::atomic<bool> closed{false};
+    std::thread receive([&] {
+        assert(fresh->Run([&] {
+            entered.set_value();
+            release_future.wait();
+        }));
+    });
+    entered_future.wait();
+    std::thread owner([&] {
+        closing.set_value();
+        fresh->Close();
+        closed = true;
+    });
+    closing_future.wait();
+    // Close must not finish while the receive callback owns the epoch.
+    assert(!closed.load());
+    release.set_value();
+    receive.join();
+    owner.join();
+    assert(closed && !fresh->Live());
+    assert(!fresh->MarkDisconnected([&] { ++callbacks; }));
+    assert(!fresh->Run([&] { ++callbacks; }));
+    assert(callbacks == 3);
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = pathlib.Path(tmp) / "transport-epoch"
+            subprocess.run(compiler + ["-std=c++17", "-pthread", "-Wall", "-Wextra", "-Werror",
+                "-I" + str(ROOT / "main/protocols"), "-x", "c++", "-", "-o", str(binary)],
+                input=driver, text=True, check=True)
+            subprocess.run([str(binary)], check=True, timeout=10)
+
+    def test_real_websocket_transport_lifecycle(self):
+        compiler = shlex.split(os.environ.get("CXX", "c++"))
+        if not compiler or not shutil.which(compiler[0]):
+            self.fail("transport lifecycle requires a host C++ compiler")
+        source = (ROOT / "main/protocols/websocket_protocol.cc").read_text()
+        header = (ROOT / "main/protocols/websocket_protocol.h").read_text()
+        declaration = header[header.index("class WebsocketProtocol"):header.rindex("#endif")]
+        driver = r'''
+#include "device_session_transport.h"
+#include <cassert>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+#include <utility>
+#include <cstdint>
+#define WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT (1 << 0)
+#define WEBSOCKET_PROTOCOL_DISCONNECTED_EVENT (1 << 1)
+#define pdTRUE true
+#define pdFALSE false
+#define pdMS_TO_TICKS(ms) (ms)
+#define ESP_LOGE(...)
+#define ESP_LOGI(...)
+using EventBits_t = unsigned;
+using EventGroupHandle_t = unsigned*;
+EventGroupHandle_t xEventGroupCreate() { return new unsigned(0); }
+void vEventGroupDelete(EventGroupHandle_t e) { delete e; }
+void xEventGroupClearBits(EventGroupHandle_t e, unsigned mask) { *e &= ~mask; }
+void xEventGroupSetBits(EventGroupHandle_t e, unsigned bits) { *e |= bits; }
+unsigned xEventGroupWaitBits(EventGroupHandle_t e, unsigned mask, bool clear, bool, int) {
+    auto bits = *e & mask;
+    if (clear) *e &= ~mask;
+    return bits;
+}
+struct cJSON {};
+struct AudioStreamPacket {};
+struct Protocol {
+    virtual ~Protocol() = default;
+    virtual bool Start() = 0;
+    virtual bool SendAudio(std::unique_ptr<AudioStreamPacket>) = 0;
+    virtual bool OpenAudioChannel() = 0;
+    virtual void CloseAudioChannel(bool = true) = 0;
+    virtual bool IsAudioChannelOpened() const = 0;
+    virtual void ProcessPending() {}
+    virtual bool SendText(const std::string&) = 0;
+    bool error_occurred_ = false;
+    std::string session_id_;
+    std::function<void()> on_audio_channel_opened_, on_audio_channel_closed_;
+    void SetError(const std::string&, const std::string& = "") { error_occurred_ = true; }
+    bool IsTimeout() const { return false; }
+};
+namespace Lang::Strings {
+    const char* SERVER_ERROR = "server";
+    const char* SERVER_TIMEOUT = "timeout";
+    const char* SERVER_NOT_CONNECTED = "disconnected";
+}
+struct Application {
+    static Application& GetInstance() { static Application app; return app; }
+    std::vector<std::function<void()>> tasks;
+    int pending = 0;
+    void Schedule(std::function<void()> callback) { tasks.push_back(std::move(callback)); }
+    void NotifyProtocolPending() { ++pending; }
+    void Flush() {
+        auto queued = std::move(tasks);
+        tasks.clear();
+        for (auto& task : queued) task();
+    }
+};
+enum class Mode { Success, ConnectFail, SendFail, NoHello, DisconnectDuringHello };
+struct ConnectResult {
+    bool ok;
+    explicit operator bool() const { return ok; }
+    ConnectResult error() const { return *this; }
+    std::string ToString() const { return "failure"; }
+};
+struct WebSocket {
+    explicit WebSocket(Mode m) : mode(m) {}
+    Mode mode;
+    bool connected = false;
+    int pongs = 0;
+    std::function<void(const char*, size_t, bool)> data;
+    std::function<void(const char*, size_t)> ping;
+    std::function<void()> disconnect;
+    void SetHeader(const char*, const char*) {}
+    void OnData(decltype(data) f) { data = std::move(f); }
+    void OnPing(decltype(ping) f) { ping = std::move(f); }
+    void OnDisconnected(decltype(disconnect) f) { disconnect = std::move(f); }
+    ConnectResult Connect(const char*) { connected = mode != Mode::ConnectFail; return {connected}; }
+    bool IsConnected() const { return connected; }
+    bool Send(const std::string&) {
+        if (mode == Mode::SendFail) return false;
+        if (mode == Mode::Success) data("hello", 5, false);
+        if (mode == Mode::DisconnectDuringHello) { connected = false; disconnect(); }
+        return true;
+    }
+    void SendPong(const char*, size_t) { ++pongs; }
+};
+struct Network {
+    Mode mode = Mode::Success;
+    std::shared_ptr<WebSocket> latest;
+    std::shared_ptr<WebSocket> CreateWebSocket(int) {
+        latest = std::make_shared<WebSocket>(mode);
+        return latest;
+    }
+};
+struct Board {
+    Network network;
+    static Board& GetInstance() { static Board b; return b; }
+    Network* GetNetwork() { return &network; }
+    std::string GetUuid() { return "client"; }
+};
+struct Settings {
+    Settings(const char*, bool) {}
+    std::string GetString(const char*) { return "fixture"; }
+    int GetInt(const char*) { return 1; }
+};
+struct SystemInfo {
+    static std::string GetMacAddress() { return "fixture"; }
+};
+''' + declaration + "\n"
+        for signature in (
+            "WebsocketProtocol::WebsocketProtocol()",
+            "WebsocketProtocol::~WebsocketProtocol()",
+            "bool WebsocketProtocol::Start()",
+            "bool WebsocketProtocol::SendText(",
+            "bool WebsocketProtocol::IsAudioChannelOpened()",
+            "void WebsocketProtocol::CloseAudioChannel(",
+            "void WebsocketProtocol::CloseTransport(",
+            "void WebsocketProtocol::ProcessPending()",
+            "bool WebsocketProtocol::OpenAudioChannel()",
+            "bool WebsocketProtocol::OpenTransport()",
+        ):
+            driver += definition(source, signature) + "\n"
+        driver += r'''
+// Stub only the data decoder and hello builder; the actual connection,
+// callback installation, waiting and teardown methods above are exercised.
+bool WebsocketProtocol::SendAudio(std::unique_ptr<AudioStreamPacket>) { return true; }
+std::string WebsocketProtocol::GetHelloMessage() { return "hello"; }
+void WebsocketProtocol::HandleData(const char*, size_t, bool) {
+    session_id_ = "session";
+    xEventGroupSetBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
+}
+int main() {
+    auto& net = Board::GetInstance().network;
+    auto& app = Application::GetInstance();
+    std::shared_ptr<WebSocket> retired;
+    int opened = 0, closed = 0;
+    {
+        WebsocketProtocol ws;
+        ws.on_audio_channel_opened_ = [&] { ++opened; };
+        ws.on_audio_channel_closed_ = [&] { ++closed; };
+        assert(ws.Start() && !ws.IsAudioChannelOpened() && !net.latest);
+        for (auto mode : {Mode::ConnectFail, Mode::SendFail, Mode::NoHello, Mode::DisconnectDuringHello}) {
+            net.mode = mode;
+            assert(!ws.OpenAudioChannel() && !ws.IsAudioChannelOpened());
+            ws.ProcessPending();
+            assert(opened == 0 && closed == 0);
+        }
+        net.mode = Mode::Success;
+        assert(ws.OpenAudioChannel() && ws.IsAudioChannelOpened() && opened == 1);
+        retired = net.latest;
+        retired->ping("x", 1);
+        ws.CloseAudioChannel();
+        assert(!ws.IsAudioChannelOpened() && closed == 1);
+        retired->disconnect();
+        ws.ProcessPending();
+        assert(closed == 1);
+        assert(ws.OpenAudioChannel() && opened == 2);
+        auto fresh = net.latest;
+        assert(ws.OpenAudioChannel() && opened == 2 && net.latest == fresh);
+        retired->data("hello", 5, false);
+        retired->disconnect();
+        app.Flush();
+        ws.ProcessPending();
+        assert(retired->pongs == 0 && ws.IsAudioChannelOpened() && closed == 1);
+        fresh->ping("x", 1);
+        app.Flush();
+        assert(fresh->pongs == 1);
+        fresh->connected = false;
+        fresh->disconnect();
+        ws.ProcessPending();
+        ws.ProcessPending();
+        assert(!ws.IsAudioChannelOpened() && closed == 2);
+        assert(ws.OpenAudioChannel() && opened == 3);
+        retired = net.latest;
+    }
+    // A retained fake callback can run after destruction without touching
+    // the old protocol or deleted event group.
+    auto pending = app.pending;
+    retired->disconnect();
+    retired->data("hello", 5, false);
+    retired->ping("x", 1);
+    app.Flush();
+    assert(app.pending == pending && closed == 2 && retired->pongs == 0);
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = pathlib.Path(tmp) / "transport-lifecycle"
+            subprocess.run(compiler + ["-std=c++17", "-pthread", "-Wall", "-Wextra", "-Werror",
+                "-I" + str(ROOT / "main/protocols"), "-x", "c++", "-", "-o", str(binary)],
+                input=driver, text=True, check=True)
+            subprocess.run([str(binary)], check=True, timeout=10)
