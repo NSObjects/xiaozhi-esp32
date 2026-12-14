@@ -39,6 +39,28 @@ Esp32Camera::Esp32Camera(const camera_config_t& config) {
 
     sensor_t* s = esp_camera_sensor_get();
     if (s) {
+#if CONFIG_PERSONAOS_VISION_JPEG
+        // OV3640 (including raw PID 0x364c) accepts the JPEG setting but
+        // delivers no JPEG frames. Reconfigure DMA for raw VGA before use.
+        if (config.pixel_format == PIXFORMAT_JPEG && s->id.PID == OV3640_PID) {
+            auto raw = config;
+            raw.pixel_format = PIXFORMAT_RGB565;
+            if (esp_camera_deinit() != ESP_OK || esp_camera_init(&raw) != ESP_OK) {
+                ESP_LOGE(TAG, "OV3640 RGB565 initialization failed");
+                return;
+            }
+            s = esp_camera_sensor_get();
+            if (!s) {
+                esp_camera_deinit();
+                return;
+            }
+            software_jpeg_ = s->id.PID == OV3640_PID && s->pixformat == PIXFORMAT_RGB565;
+        }
+        jpeg_ready_ =
+            software_jpeg_ || (s->id.PID == OV3660_PID && config.pixel_format == PIXFORMAT_JPEG &&
+                               s->pixformat == PIXFORMAT_JPEG);
+        ESP_LOGI(TAG, "PID=0x%x JPEG ready=%d software=%d", s->id.PID, jpeg_ready_, software_jpeg_);
+#endif
         if (s->id.PID == GC0308_PID) {
             s->set_hmirror(s, 0);  // Control camera mirror: 1 for mirror, 0 for normal
         }
@@ -46,7 +68,7 @@ Esp32Camera::Esp32Camera(const camera_config_t& config) {
         s->set_hmirror(s, kConfiguredHMirror ? 1 : 0);
         s->set_vflip(s, kConfiguredVFlip ? 1 : 0);
 #endif
-        ESP_LOGI(TAG, "Camera initialized: format=%d", config.pixel_format);
+        ESP_LOGI(TAG, "Camera initialized: format=%d", s->pixformat);
     }
 
     streaming_on_ = true;
@@ -73,7 +95,65 @@ void Esp32Camera::SetExplainUrl(const std::string& url, const std::string& token
     explain_token_ = token;
 }
 
+#if CONFIG_PERSONAOS_VISION_JPEG
+vision::OwnedJpeg Esp32Camera::CaptureJpeg() {
+    std::lock_guard lock(capture_mutex_);
+    if (!jpeg_ready_) {
+        return {};
+    }
+    // A queued frame and the one currently being exposed can both predate
+    // authorization. The driver timestamps VSYNC using esp_timer_get_time().
+    const auto since = esp_timer_get_time();
+    using Frame = std::unique_ptr<camera_fb_t, decltype(&esp_camera_fb_return)>;
+    Frame frame(nullptr, esp_camera_fb_return);
+    for (int i = 0; i < 3; ++i) {
+        frame.reset(esp_camera_fb_get());
+        if (!frame || frame->format != (software_jpeg_ ? PIXFORMAT_RGB565 : PIXFORMAT_JPEG)) {
+            return {};
+        }
+        const auto& ts = frame->timestamp;
+        if (ts.tv_sec * 1000000LL + ts.tv_usec >= since) {
+            break;
+        }
+        frame.reset();
+    }
+    if (!frame) {
+        return {};
+    }
+    if (software_jpeg_) {
+        if (frame->width != 640 || frame->height != 480 || frame->len != 640 * 480 * 2) {
+            return {};
+        }
+        // Exclusive ownership until fb_return. Match the manual camera byte order.
+        if (swap_bytes_enabled_) {
+            auto pixels = reinterpret_cast<uint16_t*>(frame->buf);
+            for (size_t i = 0; i < frame->len / 2; ++i) {
+                pixels[i] = __builtin_bswap16(pixels[i]);
+            }
+        }
+        uint8_t* bytes = nullptr;
+        size_t len = 0;
+        const bool ok = image_to_jpeg(frame->buf, frame->len, frame->width, frame->height,
+                                      V4L2_PIX_FMT_RGB565, 65, &bytes, &len);
+        vision::OwnedJpeg jpeg;
+        jpeg.data.reset(bytes);
+        if (!ok || !vision::OwnedJpeg::Valid(bytes, len, frame->width, frame->height)) {
+            return {};
+        }
+        jpeg.size = len;
+        return jpeg;
+    }
+    ESP_LOGD(TAG, "JPEG %ux%u", unsigned(frame->width), unsigned(frame->height));
+    return vision::OwnedJpeg::Copy(
+        frame->buf, frame->len, frame->width, frame->height,
+        [](size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); });
+}
+#endif
+
 bool Esp32Camera::Capture() {
+#if CONFIG_PERSONAOS_VISION_JPEG
+    std::lock_guard lock(capture_mutex_);
+#endif
     if (encoder_thread_.joinable()) {
         encoder_thread_.join();
     }
@@ -140,9 +220,25 @@ bool Esp32Camera::Capture() {
             }
         }
     } else if (current_fb_->format == PIXFORMAT_JPEG) {
+#if CONFIG_PERSONAOS_VISION_JPEG
+        const auto width = current_fb_->width / 2;
+        const auto height = current_fb_->height / 2;
+        const auto size = width * height * 2;
+        auto* display = Board::GetInstance().GetDisplay();
+        auto* preview = static_cast<uint8_t*>(heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (display && preview && jpg2rgb565_bounded(current_fb_->buf, current_fb_->len,
+                                                      preview, size, JPG_SCALE_2X)) {
+            display->SetPreviewImage(std::make_unique<LvglAllocatedImage>(
+                preview, size, width, height, width * 2, LV_COLOR_FORMAT_RGB565));
+        } else {
+            heap_caps_free(preview);
+            ESP_LOGW(TAG, "JPEG preview unavailable");
+        }
+#else
         // JPEG format preview usually requires decoding, skip preview display for now, just log
         ESP_LOGW(TAG, "JPEG capture success, len=%zu, but not supported for preview",
                  current_fb_->len);
+#endif
     }
 
     ESP_LOGI(TAG, "Captured frame: %dx%d, len=%zu, format=%d", current_fb_->width,
@@ -152,6 +248,9 @@ bool Esp32Camera::Capture() {
 }
 
 bool Esp32Camera::SetHMirror(bool enabled) {
+#if CONFIG_PERSONAOS_VISION_JPEG
+    std::lock_guard lock(capture_mutex_);
+#endif
     sensor_t* s = esp_camera_sensor_get();
     if (!s) {
         return false;
@@ -161,6 +260,9 @@ bool Esp32Camera::SetHMirror(bool enabled) {
 }
 
 bool Esp32Camera::SetVFlip(bool enabled) {
+#if CONFIG_PERSONAOS_VISION_JPEG
+    std::lock_guard lock(capture_mutex_);
+#endif
     sensor_t* s = esp_camera_sensor_get();
     if (!s) {
         return false;
@@ -170,6 +272,9 @@ bool Esp32Camera::SetVFlip(bool enabled) {
 }
 
 bool Esp32Camera::SetSwapBytes(bool enabled) {
+#if CONFIG_PERSONAOS_VISION_JPEG
+    std::lock_guard lock(capture_mutex_);
+#endif
     swap_bytes_enabled_ = enabled;
     return true;
 }
@@ -185,6 +290,10 @@ std::expected<std::string, std::string> Esp32Camera::Explain(const std::string& 
         return std::unexpected("Image explain URL or token is not set");
     }
 
+#if CONFIG_PERSONAOS_VISION_JPEG
+    // Serialize use of the manual framebuffer and the JPEG encoder only.
+    std::unique_lock lock(capture_mutex_);
+#endif
     if (current_fb_ == nullptr) {
         return std::unexpected("No camera frame captured");
     }
@@ -310,9 +419,7 @@ std::expected<std::string, std::string> Esp32Camera::Explain(const std::string& 
     http->Close();
 
     size_t remain_stack_size = uxTaskGetStackHighWaterMark(nullptr);
-    ESP_LOGI(TAG,
-             "Explain image size=%dx%d, compressed size=%d, remain stack size=%d, question=%s\n%s",
-             current_fb_->width, current_fb_->height, (int)jpeg_size, (int)remain_stack_size,
-             question.c_str(), result.c_str());
+    ESP_LOGI(TAG, "Explain image size=%dx%d, compressed size=%d, remain stack size=%d",
+             w, h, (int)jpeg_size, (int)remain_stack_size);
     return result;
 }

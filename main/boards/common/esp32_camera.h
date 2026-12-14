@@ -3,6 +3,7 @@
 
 #include <lvgl.h>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -20,6 +21,11 @@ struct JpegChunk {
 
 class Esp32Camera : public Camera {
 private:
+#if CONFIG_PERSONAOS_VISION_JPEG
+    std::mutex capture_mutex_;
+    bool software_jpeg_ = false;
+    bool jpeg_ready_ = false;
+#endif
     bool streaming_on_ = false;
     bool swap_bytes_enabled_ = true;  // Swap pixel byte order for RGB565, enabled by default
     std::string explain_url_;
@@ -34,6 +40,10 @@ public:
     ~Esp32Camera();
 
     virtual void SetExplainUrl(const std::string& url, const std::string& token) override;
+#if CONFIG_PERSONAOS_VISION_JPEG
+    bool SupportsJpeg() const override { return jpeg_ready_; }
+    vision::OwnedJpeg CaptureJpeg() override;
+#endif
     virtual bool Capture() override;
     virtual bool SetHMirror(bool enabled) override;
     virtual bool SetVFlip(bool enabled) override;

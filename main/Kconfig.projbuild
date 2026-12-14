@@ -1128,6 +1128,16 @@ config RECEIVE_CUSTOM_MESSAGE
         Enable custom message reception, allow the device to receive custom messages from the server (preferably through the MQTT protocol)
 
 menu "Camera Configuration"
+    config PERSONAOS_VISION_JPEG
+        bool "PersonaOS OV3660 / OV3640 JPEG upload"
+        depends on BOARD_TYPE_ESP32_S3_KORVO_2_V3
+        default n
+        select XIAOZHI_CAMERA_ALLOW_JPEG_INPUT
+        help
+            Use VGA JPEG (OV3660 hardware, OV3640 software) on the Wi-Fi
+            Korvo2. Capture and upload
+            require a negotiated device session and explicit authorization.
+
     depends on !IDF_TARGET_ESP32
 
     comment "Warning: Please read the help text before modifying these settings."
