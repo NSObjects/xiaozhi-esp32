@@ -54,6 +54,7 @@ class ProtocolCapabilitiesTest(unittest.TestCase):
             #include <vector>
             #include <cJSON.h>
             #include "cjson_utils.h"
+            #include "protocols/device_session_state.h"
             #define OPUS_FRAME_DURATION_MS 60
             struct FontCapability {
                 bool glyph_push = false;
@@ -71,6 +72,7 @@ class ProtocolCapabilitiesTest(unittest.TestCase):
             struct MqttProtocol : Protocol { std::string GetHelloMessage(); };
             struct WebsocketProtocol : Protocol {
                 int version_ = 1;
+                bool hello_requested_ = false;
                 std::string GetHelloMessage();
             };
             struct NetworkError { static NetworkError ProtocolError() { return {}; } };
@@ -98,6 +100,7 @@ class ProtocolCapabilitiesTest(unittest.TestCase):
                 }
                 MqttProtocol mqtt;
                 WebsocketProtocol ws;
+                ws.hello_requested_ = argc > 3 && std::string(argv[3]) == "session";
                 std::cout << mqtt.GetHelloMessage() << '\n' << ws.GetHelloMessage() << '\n';
                 std::string input{std::istreambuf_iterator<char>(std::cin), {}};
                 auto body = OtaBody(input);
@@ -119,9 +122,10 @@ class ProtocolCapabilitiesTest(unittest.TestCase):
                 raise RuntimeError("Capability host compile failed:\n" + result.stderr)
             cls.binaries[aec] = binary
 
-    def messages(self, body, aec=False, glyph=False, expressions=False):
+    def messages(self, body, aec=False, glyph=False, expressions=False, session=False):
         result = subprocess.run(
-            [str(self.binaries[aec]), "glyph" if glyph else "", "expressions" if expressions else ""],
+            [str(self.binaries[aec]), "glyph" if glyph else "", "expressions" if expressions else "",
+             "session" if session else ""],
             input=body, text=True, capture_output=True, check=True,
         )
 
@@ -176,6 +180,15 @@ class ProtocolCapabilitiesTest(unittest.TestCase):
         self.assertNotIn("expressions", ota["protocol"])
         _, ws, _ = self.messages("{}")
         self.assertNotIn("expressions", ws)
+
+    def test_device_session_is_only_advertised_by_opted_in_websocket_hello(self):
+        mqtt, ws, ota = self.messages("{}", session=True)
+        self.assertTrue(ws["features"]["device_session_v2"])
+        self.assertNotIn("device_session_v2", mqtt["features"])
+        self.assertNotIn("device_session_v2", ota["protocol"]["features"])
+        self.assertNotIn("vision_jpeg", ws["features"])
+        _, legacy, _ = self.messages("{}")
+        self.assertNotIn("device_session_v2", legacy["features"])
 
     def test_empty_and_whitespace_root_objects_remain_valid(self):
         for body in ("{}", "{  }", "  \n{}\n", '{ "version": 2 }\n'):

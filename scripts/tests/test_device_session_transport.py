@@ -85,6 +85,8 @@ int main() {
         declaration = header[header.index("class WebsocketProtocol"):header.rindex("#endif")]
         driver = r'''
 #include "device_session_transport.h"
+#include "device_session_control.h"
+#include <atomic>
 #include <cassert>
 #include <functional>
 #include <memory>
@@ -94,6 +96,7 @@ int main() {
 #include <cstdint>
 #define WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT (1 << 0)
 #define WEBSOCKET_PROTOCOL_DISCONNECTED_EVENT (1 << 1)
+#define WEBSOCKET_PROTOCOL_CONTROL_EVENT (1 << 2)
 #define pdTRUE true
 #define pdFALSE false
 #define pdMS_TO_TICKS(ms) (ms)
@@ -120,6 +123,7 @@ struct Protocol {
     virtual void CloseAudioChannel(bool = true) = 0;
     virtual bool IsAudioChannelOpened() const = 0;
     virtual void ProcessPending() {}
+    virtual void SetDeviceSessionNetworkAvailable(bool) {}
     virtual bool SendText(const std::string&) = 0;
     bool error_occurred_ = false;
     std::string session_id_;
@@ -145,6 +149,8 @@ struct Application {
     }
 };
 enum class Mode { Success, ConnectFail, SendFail, NoHello, DisconnectDuringHello };
+bool echo_v2 = false;
+bool ota_hint = false;
 struct ConnectResult {
     bool ok;
     explicit operator bool() const { return ok; }
@@ -156,6 +162,7 @@ struct WebSocket {
     Mode mode;
     bool connected = false;
     int pongs = 0;
+    std::vector<std::string> messages;
     std::function<void(const char*, size_t, bool)> data;
     std::function<void(const char*, size_t)> ping;
     std::function<void()> disconnect;
@@ -165,9 +172,14 @@ struct WebSocket {
     void OnDisconnected(decltype(disconnect) f) { disconnect = std::move(f); }
     ConnectResult Connect(const char*) { connected = mode != Mode::ConnectFail; return {connected}; }
     bool IsConnected() const { return connected; }
-    bool Send(const std::string&) {
+    bool Send(const std::string& message) {
+        messages.push_back(message);
         if (mode == Mode::SendFail) return false;
-        if (mode == Mode::Success) data("hello", 5, false);
+        if (mode == Mode::Success) {
+            if (message == "hello") data("hello", 5, false);
+            else if (message.find("\"state\":\"start\"") != std::string::npos) data("started", 7, false);
+            else if (message.find("\"state\":\"end\"") != std::string::npos) data("ended", 5, false);
+        }
         if (mode == Mode::DisconnectDuringHello) { connected = false; disconnect(); }
         return true;
     }
@@ -190,7 +202,7 @@ struct Board {
 struct Settings {
     Settings(const char*, bool) {}
     std::string GetString(const char*) { return "fixture"; }
-    int GetInt(const char*) { return 1; }
+    int GetInt(const char* key) { return std::string_view(key) == device_session::kOtaHintKey ? ota_hint : 1; }
 };
 struct SystemInfo {
     static std::string GetMacAddress() { return "fixture"; }
@@ -204,7 +216,15 @@ struct SystemInfo {
             "bool WebsocketProtocol::IsAudioChannelOpened()",
             "void WebsocketProtocol::CloseAudioChannel(",
             "void WebsocketProtocol::CloseTransport(",
+            "void WebsocketProtocol::ReportTransportError(",
+            "void WebsocketProtocol::SetDeviceSessionNetworkAvailable(",
+            "void WebsocketProtocol::LoseTransport()",
+            "void WebsocketProtocol::ConnectIdle()",
             "void WebsocketProtocol::ProcessPending()",
+            "void WebsocketProtocol::StopVoice()",
+            "void WebsocketProtocol::EndVoice()",
+            "bool WebsocketProtocol::DrainSessionControls()",
+            "bool WebsocketProtocol::WaitForConversation(",
             "bool WebsocketProtocol::OpenAudioChannel()",
             "bool WebsocketProtocol::OpenTransport()",
         ):
@@ -214,9 +234,31 @@ struct SystemInfo {
 // callback installation, waiting and teardown methods above are exercised.
 bool WebsocketProtocol::SendAudio(std::unique_ptr<AudioStreamPacket>) { return true; }
 std::string WebsocketProtocol::GetHelloMessage() { return "hello"; }
-void WebsocketProtocol::HandleData(const char*, size_t, bool) {
-    session_id_ = "session";
-    xEventGroupSetBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
+void WebsocketProtocol::HandleData(const char* raw, size_t len, bool) {
+    const std::string_view message(raw, len);
+    if (message == "hello") {
+        if (!hello_seen_) {
+            session_id_ = "session";
+            hello_echoed_ = hello_requested_ && echo_v2;
+            hello_seen_ = true;
+            xEventGroupSetBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
+        }
+        return;
+    }
+    device_session::ServerControl control;
+    control.session = "session";
+    control.conversation = "conversation";
+    // Fixture sends matching ACKs for first start/end and second start.
+    auto& messages = Board::GetInstance().network.latest->messages;
+    size_t requests = 0;
+    for (auto& sent : messages) if (sent.find("request_id") != std::string::npos) ++requests;
+    control.request = std::to_string(requests);
+    if (message == "started") control.kind = device_session::ControlKind::Started;
+    else if (message == "ended") control.kind = device_session::ControlKind::Ended;
+    else if (message == "end_requested") control.kind = device_session::ControlKind::EndRequested;
+    else return;
+    controls_.Push(std::move(control));
+    xEventGroupSetBits(event_group_handle_, WEBSOCKET_PROTOCOL_CONTROL_EVENT);
 }
 int main() {
     auto& net = Board::GetInstance().network;
@@ -270,6 +312,43 @@ int main() {
     retired->ping("x", 1);
     app.Flush();
     assert(app.pending == pending && closed == 2 && retired->pongs == 0);
+
+    ota_hint = echo_v2 = true;
+    opened = closed = 0;
+    {
+        WebsocketProtocol ws;
+        ws.on_audio_channel_opened_ = [&] { ++opened; };
+        ws.on_audio_channel_closed_ = [&] { ++closed; };
+        ws.SetDeviceSessionNetworkAvailable(true);
+        auto connection = net.latest;
+        assert(connection->connected && !ws.IsAudioChannelOpened());
+        assert(opened == 0 && closed == 0);
+        assert(ws.OpenAudioChannel() && opened == 1 && net.latest == connection);
+        ws.CloseAudioChannel();
+        assert(!ws.IsAudioChannelOpened() && closed == 1 && net.latest == connection);
+        ws.ProcessPending();
+        assert(ws.OpenAudioChannel() && opened == 2 && net.latest == connection);
+        connection->data("end_requested", 13, false);
+        ws.ProcessPending();
+        assert(!ws.IsAudioChannelOpened() && closed == 2);
+        ws.ProcessPending();
+        assert(ws.OpenAudioChannel() && opened == 3 && net.latest == connection);
+        ws.SetDeviceSessionNetworkAvailable(false);
+        assert(!ws.IsAudioChannelOpened() && closed == 3);
+        connection->disconnect();
+        ws.ProcessPending();
+        assert(closed == 3);
+    }
+    echo_v2 = false;
+    {
+        WebsocketProtocol ws;
+        ws.SetDeviceSessionNetworkAvailable(true);
+        auto probe = net.latest;
+        assert(!ws.IsAudioChannelOpened());
+        ws.ProcessPending();
+        assert(net.latest == probe);
+        assert(ws.OpenAudioChannel() && net.latest != probe);
+    }
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

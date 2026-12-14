@@ -4,6 +4,9 @@
 
 #include "protocol.h"
 #include "device_session_transport.h"
+#include "device_session_control.h"
+
+#include <atomic>
 
 #include <memory>
 
@@ -13,6 +16,7 @@
 
 #define WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT (1 << 0)
 #define WEBSOCKET_PROTOCOL_DISCONNECTED_EVENT (1 << 1)
+#define WEBSOCKET_PROTOCOL_CONTROL_EVENT (1 << 2)
 
 class WebsocketProtocol : public Protocol {
 public:
@@ -25,13 +29,35 @@ public:
     void CloseAudioChannel(bool send_goodbye = true) override;
     bool IsAudioChannelOpened() const override;
     void ProcessPending() override;
+    void SetDeviceSessionNetworkAvailable(bool available) override;
 
 private:
     EventGroupHandle_t event_group_handle_;
     std::shared_ptr<WebSocket> websocket_;
     int version_ = 1;
     std::shared_ptr<device_session::TransportEpoch> transport_epoch_;
-    bool audio_open_ = false;
+    std::atomic<bool> audio_open_{false};
+
+    // Only the application owner mutates State or initiates a transport write.
+    // The receive callback publishes hello once and copies bounded controls.
+    device_session::State session_;
+    device_session::ControlInbox controls_;
+    bool persistent_requested_ = false;
+    bool hello_requested_ = false;
+    bool hello_seen_ = false;
+    bool hello_echoed_ = false;
+    bool quiet_connect_ = false;
+    std::atomic<bool> voice_allowed_{false};
+    std::atomic<bool> v2_negotiated_{false};
+    device_session::State::Time next_reconnect_{};
+
+    bool DrainSessionControls();
+    bool WaitForConversation(device_session::Phase waiting);
+    void StopVoice();
+    void EndVoice();
+    void LoseTransport();
+    void ConnectIdle();
+    void ReportTransportError(const std::string& message, const std::string& detail = "");
 
     bool OpenTransport();
     void CloseTransport(bool notify_audio);
