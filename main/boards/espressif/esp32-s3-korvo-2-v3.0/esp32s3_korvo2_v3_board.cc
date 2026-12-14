@@ -62,6 +62,11 @@ private:
     esp_io_expander_handle_t io_expander_ = NULL;
     Esp32Camera* camera_;
     PowerSaveTimer* power_save_timer_;
+#if CONFIG_PERSONAOS_VISION_JPEG
+    std::mutex power_mutex_;
+    bool vision_active_ = false;
+    PowerSaveLevel requested_power_ = PowerSaveLevel::LOW_POWER;
+#endif
     PowerManager* power_manager_;
     void InitializePowerManager() {
         // PowerManager需要复用按钮的ADC句柄，所以在InitializeButtons之后调用
@@ -375,12 +380,21 @@ private:
             .ledc_timer = LEDC_TIMER_0,
             .ledc_channel = LEDC_CHANNEL_0,
 
+#if CONFIG_PERSONAOS_VISION_JPEG
+            .pixel_format = PIXFORMAT_JPEG,
+            .frame_size = FRAMESIZE_VGA,
+#else
             .pixel_format = PIXFORMAT_RGB565,
             .frame_size = FRAMESIZE_QVGA,
+#endif
             .jpeg_quality = 12,
             .fb_count = 2,
             .fb_location = CAMERA_FB_IN_PSRAM,
+#if CONFIG_PERSONAOS_VISION_JPEG
+            .grab_mode = CAMERA_GRAB_LATEST,
+#else
             .grab_mode = CAMERA_GRAB_WHEN_EMPTY,
+#endif
             .sccb_i2c_port = (i2c_port_t)1,
         };
 
@@ -440,7 +454,28 @@ public:
         return true;
     }
 
+#if CONFIG_PERSONAOS_VISION_JPEG
+    // Audio transitions can request idle power while camera traffic continues.
+    // Restore the most recent request only after the camera worker stops.
+    void SetVisionActive(bool active) override {
+        std::lock_guard lock(power_mutex_);
+        if (vision_active_ == active) {
+            return;
+        }
+        vision_active_ = active;
+        power_save_timer_->SetEnabled(!active);
+        WifiBoard::SetPowerSaveLevel(active ? PowerSaveLevel::PERFORMANCE : requested_power_);
+    }
+#endif
+
     virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
+#if CONFIG_PERSONAOS_VISION_JPEG
+        std::lock_guard lock(power_mutex_);
+        requested_power_ = level;
+        if (vision_active_) {
+            return;
+        }
+#endif
         if (level != PowerSaveLevel::LOW_POWER) {
             power_save_timer_->WakeUp();
         }

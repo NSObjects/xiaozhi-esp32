@@ -22,6 +22,8 @@ class Esp32CameraUploadTest(unittest.TestCase):
         methods = source[source.index(
             "std::expected<std::string, std::string> Esp32Camera::Explain("
         ):]
+        capture = source[source.index("vision::OwnedJpeg Esp32Camera::CaptureJpeg()"):
+                         source.index("#endif", source.index("vision::OwnedJpeg Esp32Camera::CaptureJpeg()"))]
         driver = r'''
 #include <algorithm>
 #include <cassert>
@@ -31,6 +33,11 @@ class Esp32CameraUploadTest(unittest.TestCase):
 #include <expected>
 #include <map>
 #include <memory>
+#include <mutex>
+#include "camera_jpeg.h"
+#define CONFIG_PERSONAOS_VISION_JPEG 1
+#define ESP_LOGD(...) ((void)0)
+#define heap_caps_malloc(n, flags) std::malloc(n)
 #include <string>
 
 #define ESP_LOGI(...) ((void)0)
@@ -47,7 +54,13 @@ struct Frame {
     size_t len;
     uint16_t width = 320, height = 240;
     int format = PIXFORMAT_JPEG;
+    timeval timestamp{};
 };
+using camera_fb_t = Frame;
+static Frame* pending;
+static int returned;
+Frame* esp_camera_fb_get() { return pending; }
+void esp_camera_fb_return(Frame*) { ++returned; }
 static const std::string jpeg("\xff\xd8\0\xff\xd9", 5);
 static uint8_t* jpeg_allocation;
 bool image_to_jpeg(uint8_t*, size_t, uint16_t, uint16_t, int, int,
@@ -118,6 +131,9 @@ struct SystemInfo { static std::string GetMacAddress() { return "device-id"; } }
 class Esp32Camera {
 public:
     Frame* current_fb_;
+    std::mutex capture_mutex_;
+    bool jpeg_ready_ = true, software_jpeg_ = false, swap_bytes_enabled_ = true;
+    vision::OwnedJpeg CaptureJpeg();
     uint8_t* encode_buf_ = nullptr;
     size_t encode_buf_size_ = 0;
     std::string explain_url_ = "https://legacy.example/", explain_token_ = "legacy-token";
@@ -125,12 +141,28 @@ public:
     std::expected<std::string, std::string> Explain(
         const std::string&, const std::string&, const std::string&);
 };
+// @CAPTURE@
 #define free FreeJpeg
 // @METHODS@
 #undef free
 int main() {
     Frame frame{nullptr, 0};
     Esp32Camera camera{&frame};
+    static uint16_t raw[640 * 480] = {0x1234};
+    Frame rgb{reinterpret_cast<uint8_t*>(raw), sizeof(raw), 640, 480, PIXFORMAT_RGB565};
+    pending = &rgb;
+    assert(!camera.CaptureJpeg().data && returned == 1);
+    camera.software_jpeg_ = true;
+    rgb.len--;
+    assert(!camera.CaptureJpeg().data && returned == 2);
+    rgb.len++;
+    {
+        auto result = camera.CaptureJpeg();
+        assert(result.data.get() == jpeg_allocation && result.size == jpeg.size());
+        assert(raw[0] == 0x3412 && returned == 3);
+    }
+    jpeg_allocation = nullptr;
+    camera.software_jpeg_ = false;
     for (Mode mode : {Mode::Full, Mode::Partial}) {
         state = {}; state.mode = mode;
         auto result = camera.Explain("look");
@@ -154,7 +186,7 @@ int main() {
         assert(!jpeg_allocation);
     }
 }
-'''.replace("// @METHODS@", methods)
+'''.replace("// @METHODS@", methods).replace("// @CAPTURE@", capture)
         with tempfile.TemporaryDirectory() as directory:
             cpp = Path(directory) / "camera_upload.cc"
             binary = Path(directory) / "camera_upload"
@@ -162,7 +194,7 @@ int main() {
             compiled = subprocess.run(
                 compiler + ["-std=c++23", "-fno-exceptions", "-g",
                             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-                            str(cpp), "-o", str(binary)],
+                            "-I", str(ROOT / "main/boards/common"), str(cpp), "-o", str(binary)],
                 capture_output=True, text=True,
             )
             self.assertEqual(compiled.returncode, 0, compiled.stderr)

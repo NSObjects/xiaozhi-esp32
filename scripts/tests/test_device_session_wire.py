@@ -11,7 +11,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 class DeviceSessionWireTests(unittest.TestCase):
-    def test_control_codec(self):
+    def test_vision(self):
+        self.compile_and_run(pathlib.Path(__file__).with_name("vision_test.cc").read_text())
+
+    def compile_and_run(self, source):
         compiler = shlex.split(os.environ.get("CXX", "c++"))
         if not compiler or not shutil.which(compiler[0]):
             self.fail("Device Session wire tests require a host compiler")
@@ -23,6 +26,14 @@ class DeviceSessionWireTests(unittest.TestCase):
             if os.environ.get("DEVICE_SESSION_WIRE_REQUIRED") == "1":
                 self.fail(probe.stderr)
             self.skipTest("requires host cJSON headers and library")
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = pathlib.Path(tmp) / "session-wire"
+            subprocess.run(compiler + ["-std=c++17", "-Wall", "-Wextra", "-Werror",
+                "-I" + str(ROOT / "main/protocols"), *flags, "-x", "c++", "-", *libs, "-o", str(binary)],
+                input=source, text=True, check=True)
+            subprocess.run([str(binary)], check=True)
+
+    def test_control_codec(self):
         source = r'''
 #include "device_session_wire.h"
 #include <cassert>
@@ -98,9 +109,4 @@ int main() {
     assert(EncodeHeartbeat(state, 2).empty());
 }
 '''
-        with tempfile.TemporaryDirectory() as tmp:
-            binary = pathlib.Path(tmp) / "session-wire"
-            subprocess.run(compiler + ["-std=c++17", "-Wall", "-Wextra", "-Werror",
-                "-I" + str(ROOT / "main/protocols"), *flags, "-x", "c++", "-", *libs, "-o", str(binary)],
-                input=source, text=True, check=True)
-            subprocess.run([str(binary)], check=True)
+        self.compile_and_run(source)

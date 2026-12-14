@@ -2,6 +2,12 @@
 #define CAMERA_H
 
 #include <expected>
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+#if CONFIG_PERSONAOS_VISION_JPEG
+#include "camera_jpeg.h"
+#endif
 #include <string>
 
 class Camera {
@@ -9,6 +15,10 @@ public:
     virtual ~Camera() = default;
 
     virtual void SetExplainUrl(const std::string& url, const std::string& token) = 0;
+#if CONFIG_PERSONAOS_VISION_JPEG
+    virtual bool SupportsJpeg() const { return false; }
+    virtual vision::OwnedJpeg CaptureJpeg() { return {}; }
+#endif
     virtual bool Capture() = 0;
     virtual bool SetHMirror(bool enabled) = 0;
     virtual bool SetVFlip(bool enabled) = 0;

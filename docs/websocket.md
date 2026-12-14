@@ -536,3 +536,29 @@ This protocol carries JSON text and binary Opus frames over a WebSocket connecti
 - **Extensibility**: extra fields in JSON, additional headers for authentication.
 
 Server and device must agree on the meaning, timing, and error handling of each message type so the session runs smoothly. The text above provides the baseline for integration, debugging, and extension.
+
+## PersonaOS camera
+
+The [Korvo2 vision build](../main/boards/espressif/esp32-s3-korvo-2-v3.0/README.md)
+offers `features.vision_jpeg` alongside `device_session_v2` on authenticated WSS.
+Both features require a positive hello echo. The device waits for a complete
+configuration on that connection. For example, with `wss://demo.example/api/device/ws`:
+
+```json
+{"type":"vision","state":"config","session_id":"s","revision":2,"enabled":true,"interval_ms":1000,"upload_url":"https://demo.example/api/device/vision/frame"}
+{"type":"vision","state":"ack","session_id":"s","revision":2,"status":"running"}
+```
+
+The interval is 500–5000 ms. Identical repeats re-ACK without restarting.
+Older or conflicting revisions are ignored. A newer disabled config returns
+`stopped`. Fatal failures return `error`. A voice conversation ending has no
+effect on the camera. Losing the device session invalidates all config.
+
+Each raw JPEG POST uses the exact HTTPS sibling endpoint derived locally,
+without redirects. Headers reuse Authorization, Device-Id and Client-Id plus
+X-Device-Session-Id, X-Vision-Revision, X-Frame-Sequence (increasing across
+revisions), Content-Type image/jpeg and Content-Length. Maximum 512 KiB.
+The worker reuses the TLS client after HTTP 204. HTTP 401, 403 and 409 halt
+capture until new authorization. Transport failures and congestion discard
+the frame and back off up to 30 seconds. No offline queue or persistent image
+storage is used.

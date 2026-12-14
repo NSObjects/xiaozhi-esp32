@@ -94,6 +94,9 @@ void WebsocketProtocol::CloseTransport(bool notify_audio) {
     if (transport_epoch_) {
         transport_epoch_->Close();
     }
+#if CONFIG_PERSONAOS_VISION_JPEG
+    vision_.Disconnect();
+#endif
     // Retire callbacks before reset; reset may synchronously invoke disconnect.
     websocket_.reset();
     transport_epoch_.reset();
@@ -212,6 +215,11 @@ void WebsocketProtocol::EndVoice() {
 }
 
 bool WebsocketProtocol::DrainSessionControls() {
+#if CONFIG_PERSONAOS_VISION_JPEG
+    if (auto ack = vision_.TakeAck(); !ack.empty() && !SendText(ack)) {
+        return false;
+    }
+#endif
     if (controls_.Failed()) {
         return false;
     }
@@ -324,6 +332,11 @@ bool WebsocketProtocol::OpenTransport() {
     websocket_->SetHeader("Protocol-Version", std::to_string(version_).c_str());
     websocket_->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
     websocket_->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());
+#if CONFIG_PERSONAOS_VISION_JPEG
+    if (hello_requested_) {
+        vision_.Prepare(url, token);
+    }
+#endif
 
     auto epoch = std::make_shared<device_session::TransportEpoch>();
     transport_epoch_ = epoch;
@@ -348,10 +361,16 @@ bool WebsocketProtocol::OpenTransport() {
     });
 
     const auto events = event_group_handle_;
-    websocket_->OnDisconnected([epoch, events]() {
+#if CONFIG_PERSONAOS_VISION_JPEG
+    auto* vision_service = &vision_;
+#endif
+    websocket_->OnDisconnected([=]() {
         // Keep event-group access within the epoch's lifetime fence. A
         // disconnect during hello must wake the waiting owner as well.
         epoch->MarkDisconnected([&]() {
+#if CONFIG_PERSONAOS_VISION_JPEG
+            vision_service->Disconnect();
+#endif
             xEventGroupSetBits(events, WEBSOCKET_PROTOCOL_DISCONNECTED_EVENT);
             Application::GetInstance().NotifyProtocolPending();
         });
@@ -446,6 +465,12 @@ void WebsocketProtocol::HandleData(const char* data, size_t len, bool binary) {
         if (cJSON_IsString(type)) {
             if (strcmp(type->valuestring, "hello") == 0) {
                 ParseServerHello(root);
+#if CONFIG_PERSONAOS_VISION_JPEG
+            } else if (strcmp(type->valuestring, "vision") == 0) {
+                if (hello_echoed_ && len <= 4096) {
+                    vision_.Configure(root);
+                }
+#endif
             } else if (hello_requested_ && hello_echoed_) {
                 device_session::ServerControl control;
                 const auto parsed = device_session::ParseServerControl(root, control);
@@ -528,6 +553,11 @@ std::string WebsocketProtocol::GetHelloMessage() {
         auto features = cJSON_GetObjectItemCaseSensitive(root, "features");
         if (cJSON_IsObject(features)) {
             cJSON_AddBoolToObject(features, device_session::kHelloFeature, true);
+#if CONFIG_PERSONAOS_VISION_JPEG
+            if (vision_.Available()) {
+                cJSON_AddBoolToObject(features, vision::kFeature, true);
+            }
+#endif
         }
     }
     AddExpressionCapabilities(root, Board::GetInstance().GetDisplay());
@@ -580,6 +610,11 @@ void WebsocketProtocol::ParseServerHello(const cJSON* root) {
     auto features = cJSON_GetObjectItemCaseSensitive(root, "features");
     hello_echoed_ = hello_requested_ && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(features,
         device_session::kHelloFeature));
+#if CONFIG_PERSONAOS_VISION_JPEG
+    if (hello_echoed_ && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(features, vision::kFeature))) {
+        vision_.Bind(session_id_);
+    }
+#endif
     hello_seen_ = true;
     xEventGroupSetBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
 }

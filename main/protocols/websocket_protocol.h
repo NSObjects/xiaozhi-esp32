@@ -2,6 +2,12 @@
 #define _WEBSOCKET_PROTOCOL_H_
 
 
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+#if CONFIG_PERSONAOS_VISION_JPEG
+#include "vision_service.h"
+#endif
 #include "protocol.h"
 #include "device_session_transport.h"
 #include "device_session_control.h"
@@ -34,6 +40,9 @@ public:
     bool KeepsDeviceAwake() const override { return persistent_requested_.load(); }
 
 private:
+#if CONFIG_PERSONAOS_VISION_JPEG
+    vision::VisionService vision_;
+#endif
     EventGroupHandle_t event_group_handle_;
     std::shared_ptr<WebSocket> websocket_;
     int version_ = 1;
