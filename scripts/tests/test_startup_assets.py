@@ -30,6 +30,7 @@ class StartupAssetsTests(unittest.TestCase):
             "void Application::CheckAssetsVersion()",
         ))
         platform = r'''
+            #include <atomic>
             #include <cassert>
             #include <cstdint>
             #include <cstdio>
@@ -170,6 +171,7 @@ class StartupAssetsTests(unittest.TestCase):
                 NotifyPlayer notify_player_;
                 StateMachine state_machine_;
                 int event_group_ = 0, clock_timer_handle_ = 0;
+                std::atomic<bool> network_available_{false};
                 bool assets_version_checked_ = false;
                 void Initialize();
                 void CheckAssetsVersion();
