@@ -213,9 +213,9 @@ def copy_wakenet_model(src, dst, idf_target=None):
 
 
 def process_sr_models(wakenet_model_dirs, multinet_model_dirs, build_dir, assets_dir,
-                      idf_target=None):
-    """Process SR models (wakenet and multinet) and generate srmodels.bin"""
-    if not wakenet_model_dirs and not multinet_model_dirs:
+                      idf_target=None, nsnet_model_dirs=()):
+    """Pack the selected speech model directories into srmodels.bin."""
+    if not (wakenet_model_dirs or multinet_model_dirs or nsnet_model_dirs):
         return None
     
     # Create SR models build directory
@@ -243,6 +243,14 @@ def process_sr_models(wakenet_model_dirs, multinet_model_dirs, build_dir, assets
             if copy_directory(multinet_model_dir, multinet_dst):
                 models_processed += 1
                 print(f"Added multinet model: {multinet_name}")
+
+    for nsnet_model_dir in nsnet_model_dirs:
+        nsnet_name = os.path.basename(nsnet_model_dir)
+        nsnet_dst = os.path.join(sr_models_build_dir, nsnet_name)
+        if not copy_directory(nsnet_model_dir, nsnet_dst):
+            raise ValueError(f"Failed to copy the selected NSNet model: {nsnet_name}")
+        models_processed += 1
+        print(f"Added NSNet model: {nsnet_name}")
     
     if models_processed == 0:
         print("Warning: No SR models were successfully processed")
@@ -456,7 +464,7 @@ def pack_assets_entries(files, name_length=32):
 
 def configure_assets_models(base_assets, output, wakenet_models, multinet_models,
                             idf_target=None, multinet_model_info=None,
-                            name_length=32, max_size=None):
+                            name_length=32, max_size=None, nsnet_model_dirs=()):
     """Replace prebuilt speech models while preserving custom/Emote UI data."""
     files = read_assets_entries(base_assets, name_length)
     if "index.json" not in files:
@@ -475,9 +483,10 @@ def configure_assets_models(base_assets, output, wakenet_models, multinet_models
     destination = Path(output)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="configured-models-", dir=destination.parent) as directory:
-        if wakenet_models or multinet_models:
+        if wakenet_models or multinet_models or nsnet_model_dirs:
             model_file = process_sr_models(wakenet_models, multinet_models, directory,
-                                           directory, idf_target=idf_target)
+                                           directory, idf_target=idf_target,
+                                           nsnet_model_dirs=nsnet_model_dirs)
             if not model_file:
                 raise ValueError("Failed to pack the selected speech models")
             files[model_file] = ((Path(directory) / model_file).read_bytes(), 0, 0)
@@ -893,7 +902,7 @@ def get_emoji_collection_path(default_emoji_collection, noto_fonts_path, project
 def build_assets_integrated(wakenet_model_paths, multinet_model_paths, text_font_path,
                             emoji_collection_path, extra_files_path, output_path,
                             multinet_model_info=None, font_bundle_id=None, max_size=None,
-                            idf_target=None):
+                            idf_target=None, nsnet_model_dirs=()):
     """
     Build assets using integrated functions (no external dependencies)
     """
@@ -913,8 +922,10 @@ def build_assets_integrated(wakenet_model_paths, multinet_model_paths, text_font
         # Process each component
         srmodels = process_sr_models(
             wakenet_model_paths, multinet_model_paths, temp_build_dir, assets_dir,
-            idf_target=idf_target,
-        ) if (wakenet_model_paths or multinet_model_paths) else None
+            idf_target=idf_target, nsnet_model_dirs=nsnet_model_dirs,
+        )
+        if nsnet_model_dirs and not srmodels:
+            raise ValueError("Failed to pack the selected NSNet model")
         text_font = process_text_font(text_font_path, assets_dir) if text_font_path else None
         emoji_collection = process_emoji_collection(emoji_collection_path, assets_dir) if emoji_collection_path else None
         extra_files = process_extra_files(extra_files_path, assets_dir) if extra_files_path else None
@@ -1009,6 +1020,16 @@ def main():
     # Read SR models from sdkconfig
     wakenet_model_names = read_wakenet_from_sdkconfig(args.sdkconfig)
     multinet_model_names = read_multinet_from_sdkconfig(args.sdkconfig)
+    nsnet_model_dirs = []
+    sdkconfig_options = Path(args.sdkconfig).read_text(encoding="utf-8").splitlines()
+    if "CONFIG_USE_AFE_NSNET2=y" in sdkconfig_options:
+        nsnet_model = Path(args.esp_sr_model_path) / "nsnet_model" / "nsnet2"
+        if "CONFIG_SR_NSN_NSNET2=y" not in sdkconfig_options or not all(
+            (nsnet_model / filename).is_file()
+            for filename in ("nsnet2_index", "nsnet2_data")
+        ):
+            parser.error("CONFIG_USE_AFE_NSNET2 requires the selected ESP-SR NSNet2 model files")
+        nsnet_model_dirs.append(str(nsnet_model))
     
     # Apply wake word logic to decide which models to package
     wakenet_model_paths = []
@@ -1090,6 +1111,7 @@ def main():
                 args.base_assets, args.output, wakenet_model_paths, multinet_model_paths,
                 idf_target=idf_target, multinet_model_info=multinet_model_info,
                 name_length=args.name_length, max_size=args.max_size,
+                nsnet_model_dirs=nsnet_model_dirs,
             )
         except (ValueError, OSError) as error:
             parser.error(str(error))
@@ -1097,7 +1119,8 @@ def main():
         return
     
     # Check if we have anything to build
-    if not wakenet_model_paths and not multinet_model_paths and not text_font_path and not emoji_collection_path and not extra_files_path and not multinet_model_info:
+    if not any((wakenet_model_paths, multinet_model_paths, nsnet_model_dirs, text_font_path,
+                emoji_collection_path, extra_files_path, multinet_model_info)):
         print("Warning: No assets to build (no SR models, text font, emoji collection, extra files, or custom wake word)")
         # Create an empty assets.bin file
         os.makedirs(os.path.dirname(args.output), exist_ok=True)
@@ -1110,7 +1133,7 @@ def main():
     success = build_assets_integrated(
         wakenet_model_paths, multinet_model_paths, text_font_path, emoji_collection_path,
         extra_files_path, args.output, multinet_model_info, font_bundle_id, args.max_size,
-        idf_target=idf_target)
+        idf_target=idf_target, nsnet_model_dirs=nsnet_model_dirs)
     
     if not success:
         sys.exit(1)

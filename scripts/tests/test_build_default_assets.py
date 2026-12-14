@@ -235,6 +235,43 @@ class ConfiguredAssetsTest(unittest.TestCase):
             self.assertNotIn("srmodels", json.loads(files["index.json"][0]))
             self.assertEqual(files["image.bin"], original["image.bin"])
 
+    def test_cli_packs_nsnet2_without_wake_word_for_default_and_custom_assets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, original = self.base_pack(root)
+            sdkconfig = root / "sdkconfig"
+            sdkconfig.write_text(
+                "CONFIG_WAKE_WORD_DISABLED=y\nCONFIG_SR_NSN_NSNET2=y\n"
+                "CONFIG_USE_AFE_NSNET2=y\n", encoding="utf-8",
+            )
+            model = root / "models/nsnet_model/nsnet2"
+            model.mkdir(parents=True)
+            (model / "nsnet2_index").write_bytes(b"index")
+            (model / "nsnet2_data").write_bytes(b"weights")
+            output = root / "configured.bin"
+            args = [
+                sys.executable, str(ROOT / "scripts/build_default_assets.py"),
+                "--sdkconfig", str(sdkconfig), "--output", str(output),
+                "--esp_sr_model_path", str(root / "models"), "--noto_fonts_path", str(root),
+            ]
+            for extra_args in ([], ["--base_assets", str(base)]):
+                with self.subTest(extra_args=extra_args):
+                    result = subprocess.run(args + extra_args, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    files = BUILD.read_assets_entries(output)
+                    index = json.loads(files["index.json"][0])
+                    models = files[index["srmodels"]][0]
+                    self.assertEqual(struct.unpack_from("<I", models)[0], 1)
+                    self.assertEqual(models[4:36].rstrip(b"\0"), b"nsnet2")
+                    self.assertIn(b"weights", models)
+                    if extra_args:
+                        self.assertEqual(files["image.bin"], original["image.bin"])
+
+            (model / "nsnet2_data").unlink()
+            result = subprocess.run(args, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("requires the selected ESP-SR NSNet2 model files", result.stderr)
+
     def test_cli_rejects_assets_that_exceed_partition_size(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

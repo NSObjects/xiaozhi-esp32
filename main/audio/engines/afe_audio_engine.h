@@ -14,6 +14,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <freertos/task.h>
+#include <sdkconfig.h>
 
 #include "audio_engine.h"
 #include "wake_words/wake_word_audio_cache.h"
@@ -112,6 +113,17 @@ private:
     void OutputRawAudio(const std::vector<int16_t>& data, uint32_t generation);
     void HandleWakeWordResult(const afe_fetch_result_t* result);
     void HandleVoiceResult(const afe_fetch_result_t* result, uint32_t generation);
+
+#if CONFIG_AFE_RUNTIME_DIAGNOSTICS
+    // Feed runs on the input task. All other diagnostic state belongs to the fetch task.
+    std::atomic<uint32_t> last_feed_us_{0};
+    int aec_status_ = -1;
+    int64_t last_diagnostics_us_ = 0;
+    int64_t max_fetch_wait_us_ = 0;
+    uint32_t vad_speech_count_ = 0;
+    uint32_t vad_silence_count_ = 0;
+    void ReportDiagnostics(int64_t now_us, int64_t fetch_wait_us);
+#endif
 };
 
 #endif

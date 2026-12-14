@@ -179,6 +179,9 @@ private:
     int decoder_frame_size_ = 0;
     DebugStatistics debug_statistics_;
     int64_t last_encode_drop_log_time_ = 0;
+#if CONFIG_AFE_RUNTIME_DIAGNOSTICS
+    int64_t last_encode_diagnostics_us_ = 0;
+#endif
     srmodel_list_t* models_list_ = nullptr;
 
     EventGroupHandle_t event_group_;

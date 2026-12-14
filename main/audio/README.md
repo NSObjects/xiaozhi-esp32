@@ -29,9 +29,47 @@ removes the matching hint, preserving newer messages and alerts. Disabled or fai
 wake-word detection and startup errors suppress the hint; subsequent idle transitions
 do not repeat it.
 
-The AFE configuration currently uses `FD_LOW_COST` AEC with
-`AEC_NLP_LEVEL_VERYAGGR`. WebRTC/NSNet noise suppression is intentionally
-disabled because the project does not ship an NSNet model.
+The AFE configuration uses `FD_LOW_COST` AEC with
+`AEC_NLP_LEVEL_VERYAGGR`. Noise suppression is off by default.
+
+### Experimental NSNet2 and VAD timing
+
+For an A/B build with the pinned ESP-SR 2.4.7 component:
+
+- In `idf.py menuconfig`, select ESP Speech Recognition > noise suppression
+  model > NSNet2 (`CONFIG_SR_NSN_NSNET2=y`).
+- Enable `CONFIG_USE_AFE_NSNET2=y` under the application audio settings.
+- The default and custom assets builders bundle NSNet2 into `srmodels.bin`
+  when the experiment is enabled. Flash the generated assets with the firmware,
+  or deliver the matching assets image through the device's assets update path.
+  The application OTA writes the app slot only.
+- Optionally enable `CONFIG_AFE_VAD_TUNING=y` and adjust
+  `CONFIG_AFE_VAD_MIN_SPEECH_MS` (128),
+  `CONFIG_AFE_VAD_MIN_NOISE_MS` (200) and
+  `CONFIG_AFE_VAD_DELAY_MS` (128). Values are initial test settings,
+  not release defaults.
+
+Startup logs distinguish requested AFE settings from the SDK's instantiated
+pipeline. If NSNet2 is absent from the loaded model list, the engine warns
+and keeps NS disabled. Check the actual pipeline for NS, AEC and VAD; the
+presence of the FD enum and NS fields alone is not hardware validation.
+Compare internal RAM/PSRAM before and after AFE creation. Do not release
+an enabled profile until wake words, playback, capture, short interruptions
+and repeated turns work on the target board.
+
+Enable `CONFIG_AFE_RUNTIME_DIAGNOSTICS=y` for both profiles in the comparison.
+During capture the device reports the latest feed call time, maximum fetch wait
+since the previous report, VAD transitions, SDK AEC status, free heap and
+cumulative encode queue drops, at most once every 10 seconds per report.
+Fetch wait includes time spent waiting for audio. VAD and drop counts are
+cumulative from initialization. The reports contain timings and counters only.
+
+The VAD timing overrides do not gate PCM output or change the ASR endpoint.
+Do not append VAD cache audio to the existing continuous uplink. Avoid
+introducing `reset_vad()` on ESP-SR 2.4.7 due to the reported ESP32-S3
+heap overwrite (espressif/esp-sr#232); retain the existing reset-buffer
+path. Test with speech, fan noise, keyboard noise and TTS playback.
+Other people's speech is not guaranteed to be removed by NSNet2.
 
 When wake-word audio upload is enabled, the most recent two seconds of PCM are
 stored in a single 64 KB PSRAM ring buffer. WakeNet and MultiNet share the same

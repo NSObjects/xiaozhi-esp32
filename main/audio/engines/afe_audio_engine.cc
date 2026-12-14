@@ -1,6 +1,8 @@
 #include "afe_audio_engine.h"
 
+#include <algorithm>
 #include <cassert>
+#include <cinttypes>
 #include <cstring>
 #include <string_view>
 #include <vector>
@@ -9,6 +11,9 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <esp_vadn_models.h>
+#if CONFIG_USE_AFE_NSNET2
+#include <esp_nsn_models.h>
+#endif
 
 #include "audio_service.h"
 #include "wake_words/custom_wake_word.h"
@@ -134,9 +139,26 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     afe_config->aec_mode = AEC_MODE_FD_LOW_COST;
     afe_config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
     afe_config->ns_init = false;
+#if CONFIG_USE_AFE_NSNET2
+    char* ns_model_name = models_ == nullptr
+                              ? nullptr
+                              : esp_srmodel_filter(models_, ESP_NSNET_PREFIX, "2");
+    if (ns_model_name != nullptr) {
+        afe_config->ns_init = true;
+        afe_config->afe_ns_mode = AFE_NS_MODE_NET;
+        afe_config->ns_model_name = ns_model_name;
+    } else {
+        ESP_LOGW(TAG, "NSNet2 requested but model not loaded; continuing with NS disabled");
+    }
+#endif
     afe_config->vad_init = kUseAfeForVoiceProcessing;
     afe_config->vad_mode = VAD_MODE_0;
     afe_config->vad_min_noise_ms = 100;
+#if CONFIG_AFE_VAD_TUNING
+    afe_config->vad_min_speech_ms = CONFIG_AFE_VAD_MIN_SPEECH_MS;
+    afe_config->vad_min_noise_ms = CONFIG_AFE_VAD_MIN_NOISE_MS;
+    afe_config->vad_delay_ms = CONFIG_AFE_VAD_DELAY_MS;
+#endif
     if (vad_model_name != nullptr) {
         afe_config->vad_model_name = vad_model_name;
     }
@@ -184,6 +206,19 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     afe_config->agc_init = false;
     afe_config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
 
+    // The SDK may resolve conflicts between AFE modules internally. These are
+    // requested settings; print_pipeline() below reports the instantiated path.
+    ESP_LOGI(TAG, "Requested FD AFE: input=%s reference=%d AEC=%d NS=%s VAD=%d model=%s mode=%d speech=%dms noise=%dms delay=%dms",
+             input_format.c_str(), ref_num, afe_config->aec_init,
+             afe_config->ns_init && afe_config->ns_model_name != nullptr
+                 ? afe_config->ns_model_name : "off",
+             afe_config->vad_init,
+             afe_config->vad_model_name != nullptr ? afe_config->vad_model_name : "WebRTC/default",
+             static_cast<int>(afe_config->vad_mode), afe_config->vad_min_speech_ms,
+             afe_config->vad_min_noise_ms, afe_config->vad_delay_ms);
+    ESP_LOGI(TAG, "Before AFE create: PSRAM free=%u largest=%u",
+             heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
     ESP_LOGI(TAG, "Before AFE create: free=%u min=%u largest=%u",
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
@@ -246,8 +281,11 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     const char* detector = wake_detector_ == WakeDetector::kWakeNet
                                ? "WakeNet"
                                : (wake_detector_ == WakeDetector::kMultiNet ? "MultiNet" : "none");
-    ESP_LOGI(TAG, "Initialized FD AFE, detector: %s, NS: off, feed: %d, fetch: %d", detector,
+    ESP_LOGI(TAG, "Initialized FD AFE, detector: %s, feed: %d, fetch: %d", detector,
              afe_iface_->get_feed_chunksize(afe_data_), afe_iface_->get_fetch_chunksize(afe_data_));
+    ESP_LOGI(TAG, "After AFE create: PSRAM free=%u largest=%u",
+             heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
     ESP_LOGI(TAG, "After AFE create: free=%u min=%u largest=%u",
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
@@ -277,7 +315,14 @@ void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
     input_buffer_.insert(input_buffer_.end(), data.begin(), data.end());
     size_t chunk_size = afe_iface_->get_feed_chunksize(afe_data_) * codec_->input_channels();
     while (input_buffer_.size() >= chunk_size) {
+#if CONFIG_AFE_RUNTIME_DIAGNOSTICS
+        const int64_t feed_start_us = esp_timer_get_time();
+#endif
         afe_iface_->feed(afe_data_, input_buffer_.data());
+#if CONFIG_AFE_RUNTIME_DIAGNOSTICS
+        last_feed_us_.store(static_cast<uint32_t>(esp_timer_get_time() - feed_start_us),
+                            std::memory_order_relaxed);
+#endif
         input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + chunk_size);
     }
 }
@@ -413,11 +458,13 @@ void AfeAudioEngine::ApplyAfeControls() {
     if (codec_->input_reference()) {
         const bool enable_aec = (bits & kWakeWordEnabled) ||
                                 (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled));
-        if (enable_aec) {
-            afe_iface_->enable_aec(afe_data_);
-        } else {
-            afe_iface_->disable_aec(afe_data_);
-        }
+        const int aec_status =
+            enable_aec ? afe_iface_->enable_aec(afe_data_) : afe_iface_->disable_aec(afe_data_);
+#if CONFIG_AFE_RUNTIME_DIAGNOSTICS
+        aec_status_ = aec_status;
+#else
+        (void)aec_status;
+#endif
     }
 }
 
@@ -456,7 +503,13 @@ void AfeAudioEngine::ProcessingTask() {
             voice_generation = voice_generation_;
             generation = control_generation_.load();
         }
+#if CONFIG_AFE_RUNTIME_DIAGNOSTICS
+        const int64_t fetch_start_us = esp_timer_get_time();
+#endif
         auto* result = afe_iface_->fetch_with_delay(afe_data_, portMAX_DELAY);
+#if CONFIG_AFE_RUNTIME_DIAGNOSTICS
+        const int64_t fetch_end_us = esp_timer_get_time();
+#endif
         if (generation != control_generation_.load() ||
             (xEventGroupGetBits(event_group_) & kAfeActive) == 0) {
             // A disable/re-enable may make an old blocked fetch return after the
@@ -477,6 +530,9 @@ void AfeAudioEngine::ProcessingTask() {
         }
         if (kUseAfeForVoiceProcessing && (bits & kVoiceProcessingEnabled)) {
             HandleVoiceResult(result, voice_generation);
+#if CONFIG_AFE_RUNTIME_DIAGNOSTICS
+            ReportDiagnostics(fetch_end_us, fetch_end_us - fetch_start_us);
+#endif
         }
     }
 }
@@ -521,9 +577,15 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result, uint32_
     if (vad_state_change_callback_) {
         if (result->vad_state == VAD_SPEECH && !is_speaking_) {
             is_speaking_ = true;
+#if CONFIG_AFE_RUNTIME_DIAGNOSTICS
+            ++vad_speech_count_;
+#endif
             vad_state_change_callback_(true);
         } else if (result->vad_state == VAD_SILENCE && is_speaking_) {
             is_speaking_ = false;
+#if CONFIG_AFE_RUNTIME_DIAGNOSTICS
+            ++vad_silence_count_;
+#endif
             vad_state_change_callback_(false);
         }
     }
@@ -545,6 +607,25 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result, uint32_
         }
     }
 }
+
+#if CONFIG_AFE_RUNTIME_DIAGNOSTICS
+void AfeAudioEngine::ReportDiagnostics(int64_t now_us, int64_t fetch_wait_us) {
+    constexpr int64_t kReportIntervalUs = 10 * 1000 * 1000;
+    max_fetch_wait_us_ = std::max(max_fetch_wait_us_, fetch_wait_us);
+    if (now_us - last_diagnostics_us_ < kReportIntervalUs) {
+        return;
+    }
+    ESP_LOGI(TAG,
+             "AFE capture: feed_last_us=%" PRIu32 " fetch_wait_max_us=%" PRId64
+             " vad_speech=%" PRIu32 " vad_silence=%" PRIu32
+             " aec_result=%d internal_free=%u psram_free=%u",
+             last_feed_us_.load(std::memory_order_relaxed), max_fetch_wait_us_, vad_speech_count_,
+             vad_silence_count_, aec_status_, heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    last_diagnostics_us_ = now_us;
+    max_fetch_wait_us_ = 0;
+}
+#endif
 
 void AfeAudioEngine::OutputRawAudio(const std::vector<int16_t>& data, uint32_t generation) {
     std::lock_guard<std::mutex> lock(voice_output_mutex_);
