@@ -29,9 +29,39 @@ removes the matching hint, preserving newer messages and alerts. Disabled or fai
 wake-word detection and startup errors suppress the hint; subsequent idle transitions
 do not repeat it.
 
-The AFE configuration currently uses `FD_LOW_COST` AEC with
-`AEC_NLP_LEVEL_VERYAGGR`. WebRTC/NSNet noise suppression is intentionally
-disabled because the project does not ship an NSNet model.
+The AFE configuration uses `FD_LOW_COST` AEC with
+`AEC_NLP_LEVEL_VERYAGGR`. Noise suppression is off by default.
+
+### Experimental NSNet2 and VAD timing
+
+For an A/B build with the pinned ESP-SR 2.4.7 component:
+
+- In `idf.py menuconfig`, select ESP Speech Recognition > noise suppression
+  model > NSNet2 (`CONFIG_SR_NSN_NSNET2=y`).
+- Enable `CONFIG_USE_AFE_NSNET2=y` under the application audio settings.
+- Ensure the selected model is included in the actual model image/resources
+  loaded on the board. Flash or deliver those resources using the board's
+  supported update path; an application-only OTA may not update them.
+- Optionally enable `CONFIG_AFE_VAD_TUNING=y` and adjust
+  `CONFIG_AFE_VAD_MIN_SPEECH_MS` (128),
+  `CONFIG_AFE_VAD_MIN_NOISE_MS` (200) and
+  `CONFIG_AFE_VAD_DELAY_MS` (128). Values are initial test settings,
+  not release defaults.
+
+Startup logs distinguish requested AFE settings from the SDK's instantiated
+pipeline. If NSNet2 is absent from the loaded model list, the engine warns
+and keeps NS disabled. Check the actual pipeline for NS, AEC and VAD; the
+presence of the FD enum and NS fields alone is not hardware validation.
+Compare internal RAM/PSRAM before and after AFE creation. Do not release
+an enabled profile until wake words, playback, capture, short interruptions
+and repeated turns work on the target board.
+
+The VAD timing overrides do not gate PCM output or change the ASR endpoint.
+Do not append VAD cache audio to the existing continuous uplink. Avoid
+introducing `reset_vad()` on ESP-SR 2.4.7 due to the reported ESP32-S3
+heap overwrite (espressif/esp-sr#232); retain the existing reset-buffer
+path. Test with speech, fan noise, keyboard noise and TTS playback.
+Other people's speech is not guaranteed to be removed by NSNet2.
 
 When wake-word audio upload is enabled, the most recent two seconds of PCM are
 stored in a single 64 KB PSRAM ring buffer. WakeNet and MultiNet share the same

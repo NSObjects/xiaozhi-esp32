@@ -1064,9 +1064,45 @@ config USE_AUDIO_PROCESSOR
     default y
     depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
     help
-        Enable the shared AFE uplink path with AEC and VAD. Noise suppression
-        is not enabled because this project does not provide an NSNet model.
+        Enable the shared AFE uplink path with AEC and VAD.
         Requires ESP32-S3, ESP32-P4, or ESP32-S31 with PSRAM.
+
+config USE_AFE_NSNET2
+    bool "Experimental FD AFE NSNet2 noise suppression"
+    default n
+    depends on USE_AUDIO_PROCESSOR && SR_NSN_NSNET2
+    help
+        Enable experimental NSNet2 in the existing FD AFE pipeline.
+        Select NSNet2 under ESP Speech Recognition and include the model in
+        the model resources flashed or delivered to the device.
+        Validate the runtime AFE pipeline and full-duplex interruption
+        on the target board before enabling this in a release.
+
+config AFE_VAD_TUNING
+    bool "Experimental AFE VAD timing overrides"
+    default n
+    depends on USE_AUDIO_PROCESSOR
+    help
+        Override AFE speech and silence confirmation timings for acoustic
+        testing. This does not change uplink gating or server endpointing.
+
+config AFE_VAD_MIN_SPEECH_MS
+    int "Minimum speech duration (ms)"
+    default 128
+    range 33 1000
+    depends on AFE_VAD_TUNING
+
+config AFE_VAD_MIN_NOISE_MS
+    int "Minimum silence/noise duration (ms)"
+    default 200
+    range 65 1500
+    depends on AFE_VAD_TUNING
+
+config AFE_VAD_DELAY_MS
+    int "VAD first-frame delay (ms)"
+    default 128
+    range 0 500
+    depends on AFE_VAD_TUNING
 
 config USE_DEVICE_AEC
     bool "Enable Device-Side AEC"

@@ -9,6 +9,9 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <esp_vadn_models.h>
+#if CONFIG_USE_AFE_NSNET2
+#include <esp_nsn_models.h>
+#endif
 
 #include "audio_service.h"
 #include "wake_words/custom_wake_word.h"
@@ -134,9 +137,26 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     afe_config->aec_mode = AEC_MODE_FD_LOW_COST;
     afe_config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
     afe_config->ns_init = false;
+#if CONFIG_USE_AFE_NSNET2
+    char* ns_model_name = models_ == nullptr
+                              ? nullptr
+                              : esp_srmodel_filter(models_, ESP_NSNET_PREFIX, "2");
+    if (ns_model_name != nullptr) {
+        afe_config->ns_init = true;
+        afe_config->afe_ns_mode = AFE_NS_MODE_NET;
+        afe_config->ns_model_name = ns_model_name;
+    } else {
+        ESP_LOGW(TAG, "NSNet2 requested but model not loaded; continuing with NS disabled");
+    }
+#endif
     afe_config->vad_init = kUseAfeForVoiceProcessing;
     afe_config->vad_mode = VAD_MODE_0;
     afe_config->vad_min_noise_ms = 100;
+#if CONFIG_AFE_VAD_TUNING
+    afe_config->vad_min_speech_ms = CONFIG_AFE_VAD_MIN_SPEECH_MS;
+    afe_config->vad_min_noise_ms = CONFIG_AFE_VAD_MIN_NOISE_MS;
+    afe_config->vad_delay_ms = CONFIG_AFE_VAD_DELAY_MS;
+#endif
     if (vad_model_name != nullptr) {
         afe_config->vad_model_name = vad_model_name;
     }
@@ -184,6 +204,19 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     afe_config->agc_init = false;
     afe_config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
 
+    // The SDK may resolve conflicts between AFE modules internally. These are
+    // requested settings; print_pipeline() below reports the instantiated path.
+    ESP_LOGI(TAG, "Requested FD AFE: input=%s reference=%d AEC=%d NS=%s VAD=%d model=%s mode=%d speech=%dms noise=%dms delay=%dms",
+             input_format.c_str(), ref_num, afe_config->aec_init,
+             afe_config->ns_init && afe_config->ns_model_name != nullptr
+                 ? afe_config->ns_model_name : "off",
+             afe_config->vad_init,
+             afe_config->vad_model_name != nullptr ? afe_config->vad_model_name : "WebRTC/default",
+             static_cast<int>(afe_config->vad_mode), afe_config->vad_min_speech_ms,
+             afe_config->vad_min_noise_ms, afe_config->vad_delay_ms);
+    ESP_LOGI(TAG, "Before AFE create: PSRAM free=%u largest=%u",
+             heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
     ESP_LOGI(TAG, "Before AFE create: free=%u min=%u largest=%u",
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
@@ -246,8 +279,11 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     const char* detector = wake_detector_ == WakeDetector::kWakeNet
                                ? "WakeNet"
                                : (wake_detector_ == WakeDetector::kMultiNet ? "MultiNet" : "none");
-    ESP_LOGI(TAG, "Initialized FD AFE, detector: %s, NS: off, feed: %d, fetch: %d", detector,
+    ESP_LOGI(TAG, "Initialized FD AFE, detector: %s, feed: %d, fetch: %d", detector,
              afe_iface_->get_feed_chunksize(afe_data_), afe_iface_->get_fetch_chunksize(afe_data_));
+    ESP_LOGI(TAG, "After AFE create: PSRAM free=%u largest=%u",
+             heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
     ESP_LOGI(TAG, "After AFE create: free=%u min=%u largest=%u",
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
