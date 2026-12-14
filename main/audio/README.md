@@ -39,9 +39,10 @@ For an A/B build with the pinned ESP-SR 2.4.7 component:
 - In `idf.py menuconfig`, select ESP Speech Recognition > noise suppression
   model > NSNet2 (`CONFIG_SR_NSN_NSNET2=y`).
 - Enable `CONFIG_USE_AFE_NSNET2=y` under the application audio settings.
-- Ensure the selected model is included in the actual model image/resources
-  loaded on the board. Flash or deliver those resources using the board's
-  supported update path; an application-only OTA may not update them.
+- The default and custom assets builders bundle NSNet2 into `srmodels.bin`
+  when the experiment is enabled. Flash the generated assets with the firmware,
+  or deliver the matching assets image through the device's assets update path.
+  The application OTA writes the app slot only.
 - Optionally enable `CONFIG_AFE_VAD_TUNING=y` and adjust
   `CONFIG_AFE_VAD_MIN_SPEECH_MS` (128),
   `CONFIG_AFE_VAD_MIN_NOISE_MS` (200) and
