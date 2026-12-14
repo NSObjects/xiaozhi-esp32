@@ -587,6 +587,11 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
     task.pcm = std::move(pcm);
 
     uint32_t dropped_total = 0;
+#if CONFIG_AFE_RUNTIME_DIAGNOSTICS
+    bool report_encode_queue = false;
+    size_t encode_queue_depth = 0;
+    uint32_t encode_queue_drops = 0;
+#endif
     {
         /* Push the task to the encode queue */
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
@@ -610,9 +615,27 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
             dropped_total = ++debug_statistics_.encode_drop_count;
         }
         audio_encode_queue_.push_back(std::move(task));
+#if CONFIG_AFE_RUNTIME_DIAGNOSTICS
+        if (type == kAudioTaskTypeEncodeToSendQueue) {
+            const int64_t now_us = esp_timer_get_time();
+            if (now_us - last_encode_diagnostics_us_ >= 10 * 1000 * 1000) {
+                last_encode_diagnostics_us_ = now_us;
+                encode_queue_depth = audio_encode_queue_.size();
+                encode_queue_drops = debug_statistics_.encode_drop_count;
+                report_encode_queue = true;
+            }
+        }
+#endif
         audio_queue_cv_.notify_all();
     }
 
+#if CONFIG_AFE_RUNTIME_DIAGNOSTICS
+    if (report_encode_queue) {
+        ESP_LOGI(TAG, "Capture encode queue: pending=%u dropped_total=%lu",
+                 static_cast<unsigned>(encode_queue_depth),
+                 static_cast<unsigned long>(encode_queue_drops));
+    }
+#endif
     /* Log outside the lock (UART writes are slow and would starve the codec task),
      * at most once per second. */
     if (dropped_total > 0) {

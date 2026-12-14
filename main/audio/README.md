@@ -57,6 +57,13 @@ Compare internal RAM/PSRAM before and after AFE creation. Do not release
 an enabled profile until wake words, playback, capture, short interruptions
 and repeated turns work on the target board.
 
+Enable `CONFIG_AFE_RUNTIME_DIAGNOSTICS=y` for both profiles in the comparison.
+During capture the device reports the latest feed call time, maximum fetch wait
+since the previous report, VAD transitions, SDK AEC status, free heap and
+cumulative encode queue drops, at most once every 10 seconds per report.
+Fetch wait includes time spent waiting for audio. VAD and drop counts are
+cumulative from initialization. The reports contain timings and counters only.
+
 The VAD timing overrides do not gate PCM output or change the ASR endpoint.
 Do not append VAD cache audio to the existing continuous uplink. Avoid
 introducing `reset_vad()` on ESP-SR 2.4.7 due to the reported ESP32-S3

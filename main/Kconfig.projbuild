@@ -1086,6 +1086,14 @@ config AFE_VAD_TUNING
         Override AFE speech and silence confirmation timings for acoustic
         testing. This does not change uplink gating or server endpointing.
 
+config AFE_RUNTIME_DIAGNOSTICS
+    bool "Log periodic AFE and microphone queue diagnostics"
+    default n
+    depends on USE_AUDIO_PROCESSOR
+    help
+        Report AFE call timings, VAD transitions, heap, and encode queue
+        drops while capturing audio. Useful for comparing acoustic settings.
+
 config AFE_VAD_MIN_SPEECH_MS
     int "Minimum speech duration (ms)"
     default 128
