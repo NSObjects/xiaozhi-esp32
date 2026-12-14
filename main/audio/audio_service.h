@@ -101,6 +101,7 @@ struct AudioTask {
     uint32_t timestamp = 0;
     uint32_t playback_id = 0;
     uint32_t media_position_ms = 0;
+    uint32_t uplink_generation = 0;
 };
 
 struct DebugStatistics {
@@ -147,6 +148,10 @@ public:
     void PlaySound(const std::string_view& sound);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
+    // Fence queued and in-flight encoder output across conversations.
+    void ResetVoiceUplink(bool enabled);
+    // Called after stopping the producer, before listen/stop.
+    bool WaitForVoiceEncoding(std::chrono::milliseconds timeout);
     void SetModelsList(srmodel_list_t* models_list);
 
 private:
@@ -158,6 +163,9 @@ private:
     void* opus_decoder_ = nullptr;
     std::mutex decoder_mutex_;
     std::mutex input_resampler_mutex_;
+    // Never held across a blocking microphone read.
+    std::mutex input_feed_mutex_;
+    std::atomic<uint32_t> input_generation_{0};
     esp_ae_rate_cvt_handle_t input_resampler_ = nullptr;
     esp_ae_rate_cvt_handle_t output_resampler_ = nullptr;
 
@@ -195,6 +203,9 @@ private:
     bool output_in_flight_ = false;
     bool playback_drained_notified_ = true;
     uint32_t playback_generation_ = 0;
+    uint32_t uplink_generation_ = 0;  // Guarded by audio_queue_mutex_.
+    bool uplink_enabled_ = true;
+    bool encode_in_flight_ = false;
     // For server AEC
     FixedQueue<uint32_t, MAX_TIMESTAMPS_IN_QUEUE> timestamp_queue_;
 

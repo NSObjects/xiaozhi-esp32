@@ -12,6 +12,8 @@
 #include <memory>
 #include <functional>
 #include <cstdint>
+#include <atomic>
+#include <chrono>
 #include <vector>
 
 #include "protocol.h"
@@ -158,6 +160,16 @@ private:
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     bool auto_reply_pending_ = false;  // Final STT received in auto mode; main task only.
+    std::atomic<bool> network_available_{false};
+    bool protocol_ready_ = false;  // Main task, after activation handoff.
+    std::atomic<bool> session_voice_{false};
+    std::atomic<uint32_t> voice_generation_{0};
+    bool manual_reply_pending_ = false;
+    bool manual_end_after_drain_ = false;
+    std::chrono::steady_clock::time_point manual_reply_deadline_{};
+    void ScheduleVoice(std::function<void()>&& callback);
+    void PollDeviceSession();
+    void FinishManualConversation();
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 

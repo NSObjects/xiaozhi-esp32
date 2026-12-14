@@ -30,6 +30,8 @@ public:
     bool IsAudioChannelOpened() const override;
     void ProcessPending() override;
     void SetDeviceSessionNetworkAvailable(bool available) override;
+    bool UsesDeviceSessionV2() const override { return v2_negotiated_.load(); }
+    bool KeepsDeviceAwake() const override { return persistent_requested_.load(); }
 
 private:
     EventGroupHandle_t event_group_handle_;
@@ -42,7 +44,7 @@ private:
     // The receive callback publishes hello once and copies bounded controls.
     device_session::State session_;
     device_session::ControlInbox controls_;
-    bool persistent_requested_ = false;
+    std::atomic<bool> persistent_requested_{false};
     bool hello_requested_ = false;
     bool hello_seen_ = false;
     bool hello_echoed_ = false;
