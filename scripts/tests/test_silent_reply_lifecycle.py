@@ -46,9 +46,11 @@ struct Application {
     int finished = 0;
     void FinishManualConversation() { ++finished; manual_end_after_drain_ = false; }
     int starts = 0;
+    int diagnostics = 0;
     DeviceState GetDeviceState() { return state; }
     void SetDeviceState(DeviceState next) { state = next; }
     void StartListeningAudio() { ++starts; }
+    void LogPlaybackDiagnostics(const char*) { ++diagnostics; }
     void HandleTtsStop();
 };
 ''' + definition(application, "void Application::HandleTtsStop()") + r'''
@@ -59,7 +61,7 @@ int main() {
         assert(app.starts == 1 && app.state == kDeviceStateListening);
         assert(!app.auto_reply_pending_ && !app.pending_listening_start_);
         app.HandleTtsStop();
-        assert(app.starts == 1);
+        assert(app.starts == 1 && app.diagnostics == 2);
     }
     {
         Application app;
