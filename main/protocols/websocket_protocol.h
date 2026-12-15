@@ -57,6 +57,23 @@ private:
     bool hello_requested_ = false;
     bool hello_seen_ = false;
     bool hello_echoed_ = false;
+    // A cancelled dial keeps its socket alive until the network driver returns.
+    // Only its own event group is shared with the worker, never the protocol.
+    struct IdleDial {
+        std::shared_ptr<WebSocket> socket;
+        std::shared_ptr<device_session::TransportEpoch> epoch;
+        std::string url;
+        EventGroupHandle_t done = xEventGroupCreate();
+        bool connected = false;
+        ~IdleDial() {
+            if (done) {
+                vEventGroupDelete(done);
+            }
+        }
+    };
+    std::shared_ptr<IdleDial> idle_dial_;
+    device_session::State::Time hello_deadline_{};
+    bool waiting_idle_hello_ = false;
     bool quiet_connect_ = false;
     std::atomic<bool> voice_allowed_{false};
     std::atomic<bool> v2_negotiated_{false};
@@ -72,6 +89,10 @@ private:
     void ConnectIdle();
     void ReportTransportError(const std::string& message, const std::string& detail = "");
 
+    bool PrepareTransport(std::string& url);
+    bool StartIdleDial();
+    bool AdvanceIdleDial(bool wait);
+    bool AcceptTransport(EventBits_t bits);
     bool OpenTransport();
     void CloseTransport(bool notify_audio);
     void HandleData(const char* data, size_t len, bool binary);

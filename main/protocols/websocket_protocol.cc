@@ -8,6 +8,8 @@
 
 #include <esp_log.h>
 #include <esp_random.h>
+#include <freertos/task.h>
+#include <new>
 #include <arpa/inet.h>
 #include <cJSON.h>
 #include <algorithm>
@@ -29,7 +31,7 @@ bool WebsocketProtocol::Start() {
 }
 
 bool WebsocketProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
-    if (websocket_ == nullptr || !websocket_->IsConnected() ||
+    if (idle_dial_ || waiting_idle_hello_ || websocket_ == nullptr || !websocket_->IsConnected() ||
         (session_.IsV2() && !audio_open_)) {
         return false;
     }
@@ -62,7 +64,7 @@ bool WebsocketProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
 }
 
 bool WebsocketProtocol::SendText(const std::string& text) {
-    if (websocket_ == nullptr || !websocket_->IsConnected()) {
+    if (idle_dial_ || websocket_ == nullptr || !websocket_->IsConnected()) {
         return false;
     }
 
@@ -100,6 +102,7 @@ void WebsocketProtocol::CloseTransport(bool notify_audio) {
     vision_.Disconnect();
 #endif
     // Retire callbacks before reset; reset may synchronously invoke disconnect.
+    waiting_idle_hello_ = false;
     websocket_.reset();
     transport_epoch_.reset();
     xEventGroupClearBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT |
@@ -153,20 +156,94 @@ void WebsocketProtocol::LoseTransport() {
     retry_floor_ms_ = std::min<uint32_t>(retry_floor_ms_ * 2, 15000);
 }
 
-void WebsocketProtocol::ConnectIdle() {
-    if (!persistent_requested_ || websocket_ ||
-        device_session::State::Clock::now() < next_reconnect_) {
-        return;
+bool WebsocketProtocol::StartIdleDial() {
+    std::string url;
+    if (!PrepareTransport(url)) {
+        return false;
     }
-    quiet_connect_ = true;
-    const bool connected = OpenTransport();
-    quiet_connect_ = false;
-    if (!connected) {
-        LoseTransport();
-    } else if (!session_.IsV2()) {
+    idle_dial_ = std::make_shared<IdleDial>();
+    idle_dial_->socket = websocket_;
+    idle_dial_->epoch = transport_epoch_;
+    idle_dial_->url = std::move(url);
+    if (!idle_dial_->done) {
+        idle_dial_.reset();
+        return false;
+    }
+    // The driver can block during DNS, TLS and the HTTP upgrade. The owner
+    // retains the only writer and sends hello after this task hands off.
+    auto* work = new (std::nothrow) std::shared_ptr<IdleDial>(idle_dial_);
+    const auto connect = [](void* arg) {
+        {
+            std::unique_ptr<std::shared_ptr<IdleDial>> handle(
+                static_cast<std::shared_ptr<IdleDial>*>(arg));
+            auto& dial = **handle;
+            dial.connected = dial.epoch->Live() && dial.socket->Connect(dial.url.c_str());
+            xEventGroupSetBits(dial.done, 1);
+            Application::GetInstance().NotifyProtocolPending();
+        }
+        vTaskDelete(nullptr);
+    };
+    if (!work || xTaskCreate(connect, "ws_dial", 8192, work, 2, nullptr) != pdPASS) {
+        delete work;
+        idle_dial_.reset();
+        return false;
+    }
+    return true;
+}
+
+bool WebsocketProtocol::AdvanceIdleDial(bool wait) {
+    if (idle_dial_) {
+        const auto done = xEventGroupWaitBits(idle_dial_->done, 1, pdFALSE, pdFALSE,
+                                              wait ? pdMS_TO_TICKS(10000) : 0);
+        if (!(done & 1)) {
+            return !wait;
+        }
+        // Cancellation retires the epoch while the driver still owns the socket.
+        auto dial = std::move(idle_dial_);
+        if (dial->epoch != transport_epoch_) {
+            return !wait;
+        }
+        if (!dial->connected || !dial->epoch->Live() || !SendText(GetHelloMessage())) {
+            return false;
+        }
+        waiting_idle_hello_ = true;
+        hello_deadline_ = device_session::State::Clock::now() + std::chrono::seconds(10);
+    }
+    const auto bits = xEventGroupWaitBits(
+        event_group_handle_,
+        WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT | WEBSOCKET_PROTOCOL_DISCONNECTED_EVENT, pdTRUE,
+        pdFALSE, wait ? pdMS_TO_TICKS(10000) : 0);
+    if (!bits && !wait && device_session::State::Clock::now() < hello_deadline_) {
+        return true;
+    }
+    waiting_idle_hello_ = false;
+    if (!AcceptTransport(bits)) {
+        return false;
+    }
+    if (!session_.IsV2()) {
         // Server did not echo V2. Resume on-demand legacy behavior.
         persistent_requested_ = false;
         CloseTransport(false);
+    }
+    return true;
+}
+
+void WebsocketProtocol::ConnectIdle() {
+    if (!idle_dial_ && !waiting_idle_hello_) {
+        if (!persistent_requested_ || websocket_ ||
+            device_session::State::Clock::now() < next_reconnect_) {
+            return;
+        }
+        if (!StartIdleDial()) {
+            LoseTransport();
+            return;
+        }
+    }
+    quiet_connect_ = true;
+    const bool ok = AdvanceIdleDial(false);
+    quiet_connect_ = false;
+    if (!ok) {
+        LoseTransport();
     }
 }
 
@@ -284,6 +361,12 @@ bool WebsocketProtocol::OpenAudioChannel() {
     if (IsAudioChannelOpened()) {
         return true;
     }
+    // A foreground request may arrive between the background dial and hello.
+    // Join that attempt instead of creating a second connection for this device.
+    if ((idle_dial_ || waiting_idle_hello_) && !AdvanceIdleDial(true)) {
+        LoseTransport();
+        return false;
+    }
     if (!session_.IsV2()) {
         if (!OpenTransport()) {
             return false;
@@ -312,10 +395,10 @@ bool WebsocketProtocol::OpenAudioChannel() {
     return true;
 }
 
-bool WebsocketProtocol::OpenTransport() {
+bool WebsocketProtocol::PrepareTransport(std::string& url) {
     CloseTransport(false);
     Settings settings("websocket", false);
-    std::string url = settings.GetString("url");
+    url = settings.GetString("url");
     std::string token = settings.GetString("token");
     int version = settings.GetInt("version");
     if (version != 0) {
@@ -389,6 +472,14 @@ bool WebsocketProtocol::OpenTransport() {
     });
 
     ESP_LOGI(TAG, "Connecting to websocket server: %s with version: %d", url.c_str(), version_);
+    return true;
+}
+
+bool WebsocketProtocol::OpenTransport() {
+    std::string url;
+    if (!PrepareTransport(url)) {
+        return false;
+    }
     if (auto connected = websocket_->Connect(url.c_str()); !connected) {
         ESP_LOGE(TAG, "Failed to connect to websocket server: %s",
                  connected.error().ToString().c_str());
@@ -405,8 +496,12 @@ bool WebsocketProtocol::OpenTransport() {
     EventBits_t bits =
         xEventGroupWaitBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT |
                             WEBSOCKET_PROTOCOL_DISCONNECTED_EVENT, pdTRUE, pdFALSE, pdMS_TO_TICKS(10000));
+    return AcceptTransport(bits);
+}
+
+bool WebsocketProtocol::AcceptTransport(EventBits_t bits) {
     if (!(bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT) ||
-        (bits & WEBSOCKET_PROTOCOL_DISCONNECTED_EVENT) || !epoch->Live() || !websocket_->IsConnected()) {
+        (bits & WEBSOCKET_PROTOCOL_DISCONNECTED_EVENT) || !transport_epoch_->Live() || !websocket_->IsConnected()) {
         ESP_LOGE(TAG, "Failed to receive server hello");
         CloseTransport(false);
         ReportTransportError(Lang::Strings::SERVER_TIMEOUT);
@@ -630,4 +725,5 @@ void WebsocketProtocol::ParseServerHello(const cJSON* root) {
 #endif
     hello_seen_ = true;
     xEventGroupSetBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT);
+    Application::GetInstance().NotifyProtocolPending();
 }
