@@ -554,12 +554,12 @@ Voice capture requires a new conversation after reconnecting.
 ## PersonaOS camera
 
 The [Korvo2 vision build](../main/boards/espressif/esp32-s3-korvo-2-v3.0/README.md)
-offers `features.vision_jpeg` alongside `device_session_v2` on authenticated WSS.
+offers `features.vision_jpeg` alongside `device_session_v2` on authenticated WebSockets.
 Both features require a positive hello echo. The device waits for a complete
-configuration on that connection. For example, with `wss://demo.example/api/device/ws`:
+configuration on that connection. For example, with `ws://192.168.1.125:9322/api/device/ws`:
 
 ```json
-{"type":"vision","state":"config","session_id":"s","revision":2,"enabled":true,"interval_ms":1000,"upload_url":"https://demo.example/api/device/vision/frame"}
+{"type":"vision","state":"config","session_id":"s","revision":2,"enabled":true,"interval_ms":1000,"upload_url":"http://192.168.1.125:9322/api/device/vision/frame"}
 {"type":"vision","state":"ack","session_id":"s","revision":2,"status":"running"}
 ```
 
@@ -568,11 +568,11 @@ Older or conflicting revisions are ignored. A newer disabled config returns
 `stopped`. Fatal failures return `error`. A voice conversation ending has no
 effect on the camera. Losing the device session invalidates all config.
 
-Each raw JPEG POST uses the exact HTTPS sibling endpoint derived locally,
-without redirects. Headers reuse Authorization, Device-Id and Client-Id plus
+Each JPEG POST preserves the configured host, port and path prefix and rejects
+redirects. Local WS uses HTTP on private or loopback IPv4 literals. WSS uses HTTPS. Headers reuse Authorization, Device-Id and Client-Id plus
 X-Device-Session-Id, X-Vision-Revision, X-Frame-Sequence (increasing across
 revisions), Content-Type image/jpeg and Content-Length. Maximum 512 KiB.
-The worker reuses the TLS client after HTTP 204. HTTP 401, 403 and 409 halt
+The worker reuses the HTTP client after HTTP 204. HTTP 401, 403 and 409 halt
 capture until new authorization. Transport failures and congestion discard
 the frame and back off up to 30 seconds. No offline queue or persistent image
 storage is used.

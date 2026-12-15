@@ -22,7 +22,7 @@ capture never changes the preview or the character expression.
 
 ## Operation
 
-Provision a trusted WSS endpoint and device credentials. See the
+Provision device credentials and a WebSocket endpoint. For local use, set the OTA URL to `http://192.168.1.125:9322/api/device/ota` with your computer’s LAN IPv4 address. A private IPv4 WS endpoint uses HTTP for JPEGs on the same port. See the
 [session protocol](../../../../docs/websocket.md#personaos-camera).
 The CAM label means the capture worker is enabled, including while backing
 off. While active the board keeps Wi-Fi in performance mode and suspends display sleep. Stopping restores the latest audio power request. Check frame age on the server to confirm delivery. Disabling cancels the

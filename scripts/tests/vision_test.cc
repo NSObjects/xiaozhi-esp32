@@ -6,7 +6,17 @@ namespace {
 void CheckConfig() {
     auto url = vision::UploadURL("wss://example.org:444/a/api/device/ws");
     assert(url == "https://example.org:444/a/api/device/vision/frame");
-    for (auto socket : {"ws://example.org/device/ws", "wss://user@host/device/ws",
+    assert(vision::UploadURL("ws://192.168.1.125:9322/api/device/ws") ==
+           "http://192.168.1.125:9322/api/device/vision/frame");
+    for (auto host : {"10.0.0.1", "172.16.0.1", "172.31.255.254", "127.0.0.1"}) {
+        assert(vision::UploadURL(std::string("ws://") + host + "/device/ws") ==
+               std::string("http://") + host + "/device/vision/frame");
+    }
+    for (auto socket : {"ws://172.32.0.1/device/ws", "ws://172.15.0.1/device/ws",
+                        "ws://192.168.1.1.example/device/ws", "ws://10.0.0.1:0/device/ws",
+                        "ws://10.0.0.1:65536/device/ws", "ws://10.0.0.1@host/device/ws",
+                        "ws://10.0.0.1/../device/ws", "ws://10.0.0.1/device/ws?q",
+                        "ws://example.org/device/ws", "wss://user@host/device/ws",
                         "wss://h/device/ws?q", "wss:///device/ws", "wss://h/../device/ws"}) {
         assert(vision::UploadURL(socket).empty());
     }

@@ -8,7 +8,7 @@
 
 namespace vision {
 // Owned by WebsocketProtocol. Socket callbacks only replace desired state.
-// One low-priority worker exclusively owns the TLS handle, JPEG and badge.
+// One low-priority worker exclusively owns the HTTP client, JPEG and badge.
 class VisionService {
 public:
     ~VisionService();
