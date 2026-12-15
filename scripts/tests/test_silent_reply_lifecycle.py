@@ -22,6 +22,9 @@ class SilentReplyLifecycleTest(unittest.TestCase):
         emotion = definition(header, "enum class ManualEmotion")
         render = definition(application, "[this, display, emotion_str =")
         state = definition(application, "void Application::HandleStateChangedEvent()")
+        tts = application[application.index('if (strcmp(state->valuestring, "start")'):]
+        start = definition(tts, "[this]()")
+        speaking = state[state.index("case kDeviceStateSpeaking:"):state.index("case kDeviceStateNotifying:")]
         idle = next(line for line in state.splitlines() if "std::exchange(manual_emotion_" in line)
         idle += definition(state, "if (last_error_message_.empty())")
         driver = r'''
@@ -29,7 +32,7 @@ class SilentReplyLifecycleTest(unittest.TestCase):
 #include <chrono>
 #include <string>
 #include <utility>
-namespace Lang::Strings { const char* STANDBY = "idle"; }
+namespace Lang::Strings { const char* STANDBY = "idle"; const char* SPEAKING = "speaking"; }
 struct Display {
     std::string current = "neutral";
     int clears = 0;
@@ -48,6 +51,12 @@ struct Protocol {
     bool IsAudioChannelOpened() { return opened; }
 };
 struct AudioService {
+    int packets = 1;
+    int resets = 0;
+    void ResetDecoder() { packets = 0; ++resets; }
+    void EnableVoiceProcessing(bool) {}
+    void EnableWakeWordDetection(bool) {}
+    bool IsAfeWakeWord() { return false; }
     bool idle = true;
     bool IsPlaybackIdle() { return idle; }
 };
@@ -66,6 +75,19 @@ struct Application {
         auto display = &screen;
         ''' + idle + r'''
     }
+    struct {
+        bool allowed = true;
+        bool CanTransitionTo(DeviceState) { return allowed; }
+    } state_machine_;
+    bool aborted_ = false;
+    void Start() { (''' + start + r''')(); }
+    void UpdateSpeakingUI() {
+        auto display = &screen;
+        switch (state) {
+            ''' + speaking + r'''
+            default: break;
+        }
+    }
     DeviceState state = kDeviceStateListening;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
     Protocol protocol;
@@ -82,13 +104,30 @@ struct Application {
     int starts = 0;
     int diagnostics = 0;
     DeviceState GetDeviceState() { return state; }
-    void SetDeviceState(DeviceState next) { state = next; }
+    void SetDeviceState(DeviceState next) {
+        state = next;
+        // Deliver a packet at the earliest possible moment after state publication.
+        if (next == kDeviceStateSpeaking) ++audio_service_.packets;
+    }
     void StartListeningAudio() { ++starts; }
     void LogPlaybackDiagnostics(const char*) { ++diagnostics; }
     void HandleTtsStop();
 };
 ''' + definition(application, "void Application::HandleTtsStop()") + r'''
 int main() {
+    for (auto mode : {kListeningModeAutoStop, kListeningModeManualStop, kListeningModeRealtime}) {
+        Application app;
+        app.listening_mode_ = mode;
+        app.state_machine_.allowed = false;
+        app.Start();
+        assert(app.audio_service_.resets == 0 && app.state == kDeviceStateListening);
+        app.state_machine_.allowed = true;
+        app.Start();
+        app.UpdateSpeakingUI();
+        app.Start(); // A duplicate start must not flush an active stream.
+        assert(app.state == kDeviceStateSpeaking);
+        assert(app.audio_service_.resets == 1 && app.audio_service_.packets == 1);
+    }
     for (auto scenario : {"silent", "interrupted", "spoken", "missing", "draining"}) {
         Application app;
         app.session_voice_ = true;

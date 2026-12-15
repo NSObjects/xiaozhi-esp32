@@ -712,7 +712,13 @@ void Application::InitializeProtocol() {
                 ScheduleVoice([this]() {
                     auto_reply_pending_ = false;
                     aborted_ = false;
-                    SetDeviceState(kDeviceStateSpeaking);
+                    if (GetDeviceState() != kDeviceStateSpeaking &&
+                        state_machine_.CanTransitionTo(kDeviceStateSpeaking)) {
+                        // The receive task accepts packets as soon as Speaking is visible.
+                        // Reset before publishing that state, never in the later UI event.
+                        audio_service_.ResetDecoder();
+                        SetDeviceState(kDeviceStateSpeaking);
+                    }
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 ScheduleVoice([this]() { HandleTtsStop(); });
@@ -1208,7 +1214,6 @@ void Application::HandleStateChangedEvent() {
                 // Only AFE wake word can be detected in speaking mode
                 audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
             }
-            audio_service_.ResetDecoder();
             break;
         case kDeviceStateNotifying:
             display->SetStatus(Lang::Strings::SPEAKING);
