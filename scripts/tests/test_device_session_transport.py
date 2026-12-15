@@ -113,6 +113,10 @@ unsigned xEventGroupWaitBits(EventGroupHandle_t e, unsigned mask, bool clear, bo
     if (clear) *e &= ~mask;
     return bits;
 }
+using namespace std::chrono_literals;
+device_session::State::Time test_now{};
+uint32_t jitter = 0;
+uint32_t esp_random() { return jitter; }
 struct cJSON {};
 struct AudioStreamPacket {};
 struct Protocol {
@@ -230,7 +234,9 @@ struct SystemInfo {
             "bool WebsocketProtocol::OpenAudioChannel()",
             "bool WebsocketProtocol::OpenTransport()",
         ):
-            driver += definition(source, signature) + "\n"
+            driver += definition(source, signature).replace(
+                "device_session::State::Clock::now()", "test_now"
+            ) + "\n"
         driver += r'''
 // Stub only the data decoder and hello builder; the actual connection,
 // callback installation, waiting and teardown methods above are exercised.
@@ -316,6 +322,44 @@ int main() {
     assert(app.pending == pending && closed == 2 && retired->pongs == 0);
 
     ota_hint = echo_v2 = true;
+    {
+        WebsocketProtocol ws;
+        net.mode = Mode::ConnectFail;
+        ws.SetDeviceSessionNetworkAvailable(true);
+        // Duplicate network notifications and ticks must respect the same deadline.
+        auto retry_after = [&](auto delay) {
+            auto previous = net.latest;
+            test_now += delay - 1ms;
+            ws.SetDeviceSessionNetworkAvailable(true);
+            ws.ProcessPending();
+            assert(net.latest == previous);
+            test_now += 1ms;
+            ws.ProcessPending();
+            assert(net.latest != previous);
+        };
+        jitter = 4000;
+        retry_after(2s);
+        jitter = 0;
+        retry_after(8s);
+        retry_after(8s);
+        jitter = 15000;
+        retry_after(15s);
+        net.mode = Mode::Success;
+        jitter = 0;
+        retry_after(30s);
+        assert(ws.UsesDeviceSessionV2() && !ws.IsAudioChannelOpened());
+        net.latest->disconnect();
+        ws.ProcessPending();
+        retry_after(2s);
+        assert(ws.UsesDeviceSessionV2() && !ws.IsAudioChannelOpened());
+        ws.SetDeviceSessionNetworkAvailable(false);
+        auto offline = net.latest;
+        test_now += 1min;
+        ws.ProcessPending();
+        assert(net.latest == offline);
+        ws.SetDeviceSessionNetworkAvailable(true);
+        assert(net.latest != offline && ws.UsesDeviceSessionV2());
+    }
     opened = closed = 0;
     {
         WebsocketProtocol ws;

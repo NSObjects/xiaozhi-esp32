@@ -537,6 +537,20 @@ This protocol carries JSON text and binary Opus frames over a WebSocket connecti
 
 Server and device must agree on the meaning, timing, and error handling of each message type so the session runs smoothly. The text above provides the baseline for integration, debugging, and extension.
 
+## PersonaOS persistent connection
+
+An OTA `websocket.session_v2` value of `1` starts an idle connection when the
+network comes up. The server must echo `device_session_v2` in its hello to keep
+that connection between voice conversations. Otherwise the device resumes
+on-demand connections.
+
+The application owner schedules one background retry after a disconnect or
+failed handshake. Consecutive retries use randomized delays of 2–4, 4–8, 8–16,
+then 15–30 seconds. A successful handshake resets the delay. Losing network
+access cancels retries. A new network connection triggers an immediate attempt,
+while duplicate availability notifications preserve the pending deadline.
+Voice capture requires a new conversation after reconnecting.
+
 ## PersonaOS camera
 
 The [Korvo2 vision build](../main/boards/espressif/esp32-s3-korvo-2-v3.0/README.md)

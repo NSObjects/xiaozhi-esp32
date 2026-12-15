@@ -7,8 +7,10 @@
 #include "system_info.h"
 
 #include <esp_log.h>
+#include <esp_random.h>
 #include <arpa/inet.h>
 #include <cJSON.h>
+#include <algorithm>
 #include <cstring>
 #include "assets/lang_config.h"
 
@@ -127,18 +129,28 @@ void WebsocketProtocol::SetDeviceSessionNetworkAvailable(bool available) {
         CloseTransport(true);
         return;
     }
+    if (persistent_requested_) {
+        return;
+    }
     Settings settings("websocket", false);
     if (settings.GetInt(device_session::kOtaHintKey) != 1) {
         return;
     }
     persistent_requested_ = true;
+    retry_floor_ms_ = kInitialRetryMs;
     next_reconnect_ = device_session::State::Clock::now();
     ProcessPending();
 }
 
 void WebsocketProtocol::LoseTransport() {
     CloseTransport(true);
-    next_reconnect_ = device_session::State::Clock::now() + std::chrono::seconds(5);
+    if (!persistent_requested_) {
+        return;
+    }
+    // Spread background retries across devices even at the 30 s cap.
+    const auto delay_ms = retry_floor_ms_ + esp_random() % (retry_floor_ms_ + 1);
+    next_reconnect_ = device_session::State::Clock::now() + std::chrono::milliseconds(delay_ms);
+    retry_floor_ms_ = std::min<uint32_t>(retry_floor_ms_ * 2, 15000);
 }
 
 void WebsocketProtocol::ConnectIdle() {
@@ -406,6 +418,7 @@ bool WebsocketProtocol::OpenTransport() {
         ReportTransportError(Lang::Strings::SERVER_ERROR);
         return false;
     }
+    retry_floor_ms_ = kInitialRetryMs;
     v2_negotiated_ = session_.IsV2();
 
     return true;

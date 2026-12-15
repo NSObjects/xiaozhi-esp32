@@ -60,6 +60,8 @@ private:
     bool quiet_connect_ = false;
     std::atomic<bool> voice_allowed_{false};
     std::atomic<bool> v2_negotiated_{false};
+    static constexpr uint32_t kInitialRetryMs = 2000;
+    uint32_t retry_floor_ms_ = kInitialRetryMs;
     device_session::State::Time next_reconnect_{};
 
     bool DrainSessionControls();
