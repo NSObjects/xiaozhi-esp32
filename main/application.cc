@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 #define TAG "Application"
 
@@ -751,8 +752,11 @@ void Application::InitializeProtocol() {
         } else if (strcmp(type->valuestring, "llm") == 0) {
             auto emotion = cJSON_GetObjectItem(root, "emotion");
             if (cJSON_IsString(emotion)) {
-                ScheduleVoice([display, emotion_str = std::string(emotion->valuestring)]() {
-                    display->SetEmotion(emotion_str.c_str());
+                ScheduleVoice([this, display, emotion_str = std::string(emotion->valuestring)]() {
+                    const bool shown = display->SetEmotion(emotion_str.c_str());
+                    if (manual_reply_pending_) {
+                        manual_emotion_ = shown ? ManualEmotion::Shown : ManualEmotion::None;
+                    }
                 });
             }
         } else if (strcmp(type->valuestring, "mcp") == 0) {
@@ -1141,6 +1145,8 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
+    // A new interaction or an interrupted reply consumes the previous turn's display state.
+    const auto emotion = std::exchange(manual_emotion_, ManualEmotion::None);
     clock_ticks_ = 0;
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
@@ -1162,9 +1168,10 @@ void Application::HandleStateChangedEvent() {
             // otherwise wipe the status, emotion, and chat message.
             if (last_error_message_.empty()) {
                 display->SetStatus(Lang::Strings::STANDBY);
-                display->ClearChatMessages();  // Clear messages first
-                display->SetEmotion(
-                    "neutral");  // Then set emotion (wechat mode checks child count)
+                display->ClearChatMessages();  // WeChat mode checks child count before rendering.
+                if (emotion != ManualEmotion::Completed) {
+                    display->SetEmotion("neutral");
+                }
             }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);
@@ -1351,7 +1358,7 @@ void Application::LogPlaybackDiagnostics(const char* reason) {
 // A control-only reply has no tts/start. In auto mode, the device is
 // still Listening, but the server has completed the previous capture.
 // A final STT marks that specific reply; an unsolicited or duplicate stop
-// must not start another capture. Manual and realtime modes are unchanged.
+// must not start another capture. Manual V2 closes the conversation even for silent replies.
 void Application::HandleTtsStop() {
     LogPlaybackDiagnostics("tts_stop");
     const bool had_auto_reply = auto_reply_pending_;
@@ -1359,6 +1366,9 @@ void Application::HandleTtsStop() {
     const auto state = GetDeviceState();
     if (session_voice_ && listening_mode_ == kListeningModeManualStop &&
         (manual_reply_pending_ || state == kDeviceStateSpeaking)) {
+        if (state == kDeviceStateListening && manual_emotion_ == ManualEmotion::Shown) {
+            manual_emotion_ = ManualEmotion::Completed;
+        }
         manual_reply_pending_ = false;
         if (audio_service_.IsPlaybackIdle()) {
             FinishManualConversation();

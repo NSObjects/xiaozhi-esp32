@@ -551,6 +551,10 @@ access cancels retries. A new network connection triggers an immediate attempt,
 while duplicate availability notifications preserve the pending deadline.
 Voice capture requires a new conversation after reconnecting.
 
+For a manual V2 reply with a successfully displayed `llm/emotion` and a
+terminal `tts/stop` without `tts/start`, the device closes the conversation
+and keeps the expression on the idle screen until the next interaction.
+
 ## PersonaOS camera
 
 The [Korvo2 vision build](../main/boards/espressif/esp32-s3-korvo-2-v3.0/README.md)

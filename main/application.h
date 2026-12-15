@@ -169,6 +169,9 @@ private:
     bool protocol_ready_ = false;  // Main task, after activation handoff.
     std::atomic<bool> session_voice_{false};
     std::atomic<uint32_t> voice_generation_{0};
+    // Main task only. An expression survives idle cleanup only after a silent terminal stop.
+    enum class ManualEmotion { None, Shown, Completed };
+    ManualEmotion manual_emotion_ = ManualEmotion::None;
     bool manual_reply_pending_ = false;
     bool manual_end_after_drain_ = false;
     std::chrono::steady_clock::time_point manual_reply_deadline_{};

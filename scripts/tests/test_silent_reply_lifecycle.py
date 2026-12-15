@@ -1,4 +1,4 @@
-"""Exercise firmware completion of a recognized auto turn without TTS start."""
+"""Exercise automatic capture recovery and manual expression lifetime on terminal stop."""
 import os
 import shlex
 import shutil
@@ -13,14 +13,34 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class SilentReplyLifecycleTest(unittest.TestCase):
-    def test_terminal_stop_rearms_only_recognized_auto_turn(self):
+    def test_terminal_stop_and_silent_expression_lifetime(self):
         compiler = shlex.split(os.environ.get("CXX", "c++"))
         if not compiler or shutil.which(compiler[0]) is None:
             self.skipTest("requires a host C++ compiler")
         application = (ROOT / "main/application.cc").read_text()
+        header = (ROOT / "main/application.h").read_text()
+        emotion = definition(header, "enum class ManualEmotion")
+        render = definition(application, "[this, display, emotion_str =")
+        state = definition(application, "void Application::HandleStateChangedEvent()")
+        idle = next(line for line in state.splitlines() if "std::exchange(manual_emotion_" in line)
+        idle += definition(state, "if (last_error_message_.empty())")
         driver = r'''
 #include <cassert>
 #include <chrono>
+#include <string>
+#include <utility>
+namespace Lang::Strings { const char* STANDBY = "idle"; }
+struct Display {
+    std::string current = "neutral";
+    int clears = 0;
+    void SetStatus(const char*) {}
+    void ClearChatMessages() { ++clears; }
+    bool SetEmotion(const char* value) {
+        if (std::string(value) == "missing") return false;
+        current = value;
+        return true;
+    }
+};
 enum DeviceState { kDeviceStateIdle, kDeviceStateListening, kDeviceStateSpeaking };
 enum ListeningMode { kListeningModeAutoStop, kListeningModeManualStop, kListeningModeRealtime };
 struct Protocol {
@@ -32,6 +52,20 @@ struct AudioService {
     bool IsPlaybackIdle() { return idle; }
 };
 struct Application {
+    ''' + emotion + r''';
+    ManualEmotion manual_emotion_ = ManualEmotion::None;
+    Display screen;
+    std::string last_error_message_;
+    void Render(const char* value) {
+        struct { const char* valuestring; } input{value};
+        auto emotion = &input;
+        auto display = &screen;
+        (''' + render + r''')();
+    }
+    void Idle() {
+        auto display = &screen;
+        ''' + idle + r'''
+    }
     DeviceState state = kDeviceStateListening;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
     Protocol protocol;
@@ -55,6 +89,27 @@ struct Application {
 };
 ''' + definition(application, "void Application::HandleTtsStop()") + r'''
 int main() {
+    for (auto scenario : {"silent", "interrupted", "spoken", "missing", "draining"}) {
+        Application app;
+        app.session_voice_ = true;
+        app.listening_mode_ = kListeningModeManualStop;
+        app.manual_reply_pending_ = true;
+        const std::string name = scenario;
+        app.Render(name == "missing" ? "missing" : "happy");
+        if (name == "spoken") app.state = kDeviceStateSpeaking;
+        if (name == "draining") app.audio_service_.idle = false;
+        if (name != "interrupted") app.HandleTtsStop();
+        if (name == "draining") {
+            assert(app.manual_end_after_drain_ && app.finished == 0);
+            app.FinishManualConversation();
+        }
+        app.Idle();
+        assert(app.screen.clears == 1);
+        const bool keep = name == "silent" || name == "draining";
+        assert(app.screen.current == (keep ? "happy" : "neutral"));
+        app.Idle();
+        assert(app.screen.current == "neutral");
+    }
     {
         Application app;
         app.HandleTtsStop();
