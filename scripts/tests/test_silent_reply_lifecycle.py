@@ -23,12 +23,21 @@ class SilentReplyLifecycleTest(unittest.TestCase):
         render = definition(application, "[this, display, emotion_str =")
         state = definition(application, "void Application::HandleStateChangedEvent()")
         tts = application[application.index('if (strcmp(state->valuestring, "start")'):]
+        arm = definition(tts, "if (session_voice_)")
         start = definition(tts, "[this]()")
+        receive = definition(application, "[this](std::unique_ptr<AudioStreamPacket> packet)")
+        downlink = definition(application, "void Application::QueueDownlink(")
+        downlink += definition(application, "void Application::FinishDownlinkStart(")
         speaking = state[state.index("case kDeviceStateSpeaking:"):state.index("case kDeviceStateNotifying:")]
         idle = next(line for line in state.splitlines() if "std::exchange(manual_emotion_" in line)
         idle += definition(state, "if (last_error_message_.empty())")
         driver = r'''
+#include <atomic>
 #include <cassert>
+#include <memory>
+#include <mutex>
+#include <vector>
+using AudioStreamPacket = int;
 #include <chrono>
 #include <string>
 #include <utility>
@@ -51,6 +60,11 @@ struct Protocol {
     bool IsAudioChannelOpened() { return opened; }
 };
 struct AudioService {
+    std::vector<int> decoded;
+    bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet) {
+        decoded.push_back(*packet);
+        return true;
+    }
     int packets = 1;
     int resets = 0;
     void ResetDecoder() { packets = 0; ++resets; }
@@ -79,6 +93,14 @@ struct Application {
         bool allowed = true;
         bool CanTransitionTo(DeviceState) { return allowed; }
     } state_machine_;
+    std::mutex downlink_mutex_;
+    bool tts_start_pending_ = false;
+    std::vector<std::unique_ptr<AudioStreamPacket>> early_downlink_;
+    std::atomic<unsigned> downlink_state_dropped_{0}, downlink_received_{0}, downlink_queue_rejected_{0};
+    void QueueDownlink(std::unique_ptr<AudioStreamPacket> packet);
+    void FinishDownlinkStart(bool play);
+    void Receive(int value) { (''' + receive + r''')(std::make_unique<int>(value)); }
+    void Arm() { ''' + arm + r''' }
     bool aborted_ = false;
     void Start() { (''' + start + r''')(); }
     void UpdateSpeakingUI() {
@@ -113,8 +135,23 @@ struct Application {
     void LogPlaybackDiagnostics(const char*) { ++diagnostics; }
     void HandleTtsStop();
 };
-''' + definition(application, "void Application::HandleTtsStop()") + r'''
+''' + downlink + definition(application, "void Application::HandleTtsStop()") + r'''
 int main() {
+    {
+        Application app;
+        app.session_voice_ = true;
+        app.Receive(0);
+        app.Arm();
+        app.Receive(1);
+        app.FinishDownlinkStart(false); // Conversation closed before the scheduled start.
+        assert(app.downlink_state_dropped_ == 2 && app.audio_service_.decoded.empty());
+        app.Arm();
+        for (int i = 2; i <= 6; ++i) app.Receive(i);
+        assert(app.downlink_queue_rejected_ == 1 && app.audio_service_.decoded.empty());
+        app.Start();
+        app.Receive(7);
+        assert((app.audio_service_.decoded == std::vector<int>{2, 3, 4, 5, 7}));
+    }
     for (auto mode : {kListeningModeAutoStop, kListeningModeManualStop, kListeningModeRealtime}) {
         Application app;
         app.listening_mode_ = mode;

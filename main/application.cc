@@ -588,6 +588,28 @@ void Application::CheckNewVersion() {
     }
 }
 
+void Application::QueueDownlink(std::unique_ptr<AudioStreamPacket> packet) {
+    if (GetDeviceState() != kDeviceStateSpeaking) {
+        downlink_state_dropped_.fetch_add(1, std::memory_order_relaxed);
+    } else if (!audio_service_.PushPacketToDecodeQueue(std::move(packet))) {
+        downlink_queue_rejected_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void Application::FinishDownlinkStart(bool play) {
+    // Serialize the handoff so a later packet cannot overtake the early burst.
+    std::lock_guard<std::mutex> lock(downlink_mutex_);
+    if (play) {
+        for (auto& packet : early_downlink_) {
+            QueueDownlink(std::move(packet));
+        }
+    } else {
+        downlink_state_dropped_.fetch_add(early_downlink_.size(), std::memory_order_relaxed);
+    }
+    early_downlink_.clear();
+    tts_start_pending_ = false;
+}
+
 void Application::InitializeProtocol() {
     auto& board = Board::GetInstance();
     auto display = board.GetDisplay();
@@ -613,11 +635,18 @@ void Application::InitializeProtocol() {
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
         downlink_received_.fetch_add(1, std::memory_order_relaxed);
-        if (GetDeviceState() != kDeviceStateSpeaking) {
-            downlink_state_dropped_.fetch_add(1, std::memory_order_relaxed);
-        } else if (!audio_service_.PushPacketToDecodeQueue(std::move(packet))) {
-            downlink_queue_rejected_.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(downlink_mutex_);
+        if (!tts_start_pending_) {
+            QueueDownlink(std::move(packet));
+            return;
         }
+        // Four 60 ms packets cover the initial send burst without an unbounded backlog.
+        constexpr size_t kMaxEarlyPackets = 4;
+        if (early_downlink_.size() >= kMaxEarlyPackets) {
+            downlink_queue_rejected_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        early_downlink_.push_back(std::move(packet));
     });
 
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
@@ -641,6 +670,7 @@ void Application::InitializeProtocol() {
         if (session_voice_.exchange(false)) {
             // V2 closes on the owner task after fencing the receive callback.
             ++voice_generation_;
+            FinishDownlinkStart(false);
             manual_reply_pending_ = manual_end_after_drain_ = false;
             pending_listening_start_ = auto_reply_pending_ = false;
             audio_service_.ResetVoiceUplink(false);
@@ -709,6 +739,10 @@ void Application::InitializeProtocol() {
                 return;
             }
             if (strcmp(state->valuestring, "start") == 0) {
+                if (session_voice_) {
+                    std::lock_guard<std::mutex> lock(downlink_mutex_);
+                    tts_start_pending_ = true;
+                }
                 ScheduleVoice([this]() {
                     auto_reply_pending_ = false;
                     aborted_ = false;
@@ -719,6 +753,7 @@ void Application::InitializeProtocol() {
                         audio_service_.ResetDecoder();
                         SetDeviceState(kDeviceStateSpeaking);
                     }
+                    FinishDownlinkStart(true);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 ScheduleVoice([this]() { HandleTtsStop(); });

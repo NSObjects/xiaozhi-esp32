@@ -147,6 +147,13 @@ private:
     std::string last_error_message_;
     std::string startup_wake_word_hint_message_;
     AudioService audio_service_;
+    // V2 delivers start and audio in order on the receive task. Hold only the initial
+    // burst while the main task resets the decoder and publishes Speaking.
+    std::mutex downlink_mutex_;
+    bool tts_start_pending_ = false;
+    std::vector<std::unique_ptr<AudioStreamPacket>> early_downlink_;
+    void QueueDownlink(std::unique_ptr<AudioStreamPacket> packet);
+    void FinishDownlinkStart(bool play);
     // Network receive task updates these; the main task logs snapshots.
     std::atomic<uint32_t> downlink_received_{0};
     std::atomic<uint32_t> downlink_state_dropped_{0};
