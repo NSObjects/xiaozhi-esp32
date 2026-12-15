@@ -249,9 +249,8 @@ private:
         volume_mute_button->OnClick([this]() {MuteVol();});
 
         auto play_button = adc_button_[BSP_ADC_BUTTON_PLAY];
-        play_button->OnClick([this]() {
-             ESP_LOGI(TAG, " TODO %s:%d\n", __func__, __LINE__);
-        });
+        play_button->OnPressDown([]() { Application::GetInstance().SetPushToTalk(true); });
+        play_button->OnPressUp([]() { Application::GetInstance().SetPushToTalk(false); });
 
         auto set_button = adc_button_[BSP_ADC_BUTTON_SET];
         set_button->OnClick([this]() {

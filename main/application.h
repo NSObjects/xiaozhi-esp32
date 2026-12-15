@@ -13,7 +13,7 @@
 #include <memory>
 #include <functional>
 #include <cstdint>
-#include <atomic>
+#include <optional>
 #include <chrono>
 #include <vector>
 
@@ -113,6 +113,9 @@ public:
      */
     void StopListening();
 
+    // Hold from idle for one manual turn. Safe to call from a button callback.
+    void SetPushToTalk(bool pressed);
+
     void Reboot();
     void WakeWordInvoke(const std::string& wake_word);
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
@@ -142,6 +145,9 @@ private:
     esp_timer_handle_t clock_timer_handle_ = nullptr;
     esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;
     DeviceStateMachine state_machine_;
+    // Release invalidates queued presses even while the main task waits for the start ACK.
+    std::atomic<uint32_t> push_to_talk_epoch_{0};
+    std::optional<uint32_t> push_to_talk_turn_;  // Main task only, cleared on mode changes.
     ListeningMode listening_mode_ = kListeningModeAutoStop;
     AecMode aec_mode_ = kAecOff;
     std::string last_error_message_;

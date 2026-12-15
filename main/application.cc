@@ -930,6 +930,34 @@ void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT
 
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
 
+void Application::SetPushToTalk(bool pressed) {
+    if (!pressed) {
+        const auto released = push_to_talk_epoch_.fetch_add(1);
+        Schedule([this, released]() {
+            if (push_to_talk_turn_ == released && GetDeviceState() == kDeviceStateListening) {
+                push_to_talk_turn_.reset();
+                HandleStopListeningEvent();
+            }
+        });
+        return;
+    }
+
+    const auto epoch = push_to_talk_epoch_.load();
+    if (GetDeviceState() != kDeviceStateIdle) {
+        return;
+    }
+    Schedule([this, epoch]() {
+        if (epoch != push_to_talk_epoch_ || !protocol_ready_ || !protocol_ ||
+            GetDeviceState() != kDeviceStateIdle || !SetDeviceState(kDeviceStateConnecting)) {
+            return;
+        }
+        ContinueOpenAudioChannel(kListeningModeManualStop);
+        if (GetDeviceState() == kDeviceStateListening) {
+            push_to_talk_turn_ = epoch;
+        }
+    });
+}
+
 void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
 
@@ -1353,6 +1381,13 @@ void Application::StartListeningAudio() {
         return;
     }
 
+    // A release during the handshake cancels capture before the microphone starts.
+    if (push_to_talk_turn_ && *push_to_talk_turn_ != push_to_talk_epoch_) {
+        push_to_talk_turn_.reset();
+        protocol_->CloseAudioChannel();
+        SetDeviceState(kDeviceStateIdle);
+        return;
+    }
     if (session_voice_) {
         audio_service_.ResetVoiceUplink(true);
     }
@@ -1531,6 +1566,7 @@ void Application::AbortSpeaking(AbortReason reason) {
 }
 
 void Application::SetListeningMode(ListeningMode mode) {
+    push_to_talk_turn_.reset();
     auto_reply_pending_ = false;
     listening_mode_ = mode;
     SetDeviceState(kDeviceStateListening);
