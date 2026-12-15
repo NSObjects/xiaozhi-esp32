@@ -160,6 +160,11 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
     afe_config->vad_min_noise_ms = CONFIG_AFE_VAD_MIN_NOISE_MS;
     afe_config->vad_delay_ms = CONFIG_AFE_VAD_DELAY_MS;
 #endif
+#if CONFIG_SR_VADN_VADNET1_MEDIUM
+    if (afe_config->vad_init && vad_model_name == nullptr) {
+        ESP_LOGW(TAG, "VADNet1 medium requested but missing from assets, using SDK default VAD");
+    }
+#endif
     if (vad_model_name != nullptr) {
         afe_config->vad_model_name = vad_model_name;
     }
