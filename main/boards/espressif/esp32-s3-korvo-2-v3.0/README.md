@@ -22,6 +22,11 @@ capture never changes the preview or the character expression.
 
 ## Operation
 
+Press REC to toggle the default conversation mode. For a single manual turn,
+hold PLAY from standby, wait for the listening indicator, speak and release
+PLAY to submit. Releasing during connection cancels the turn. PLAY is ignored
+during automatic listening, playback and Wi-Fi setup.
+
 Provision device credentials and a WebSocket endpoint. For local use, set the OTA URL to `http://192.168.1.125:9322/api/device/ota` with your computer’s LAN IPv4 address. A private IPv4 WS endpoint uses HTTP for JPEGs on the same port. See the
 [session protocol](../../../../docs/websocket.md#personaos-camera).
 The CAM label means the capture worker is enabled, including while backing
