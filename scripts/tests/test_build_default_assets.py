@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -271,6 +272,56 @@ class ConfiguredAssetsTest(unittest.TestCase):
             result = subprocess.run(args, text=True, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("requires the selected ESP-SR NSNet2 model files", result.stderr)
+
+    def test_missing_packed_model_fails_the_afe_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            model = root / "vadnet1_medium"
+            model.mkdir()
+            output = root / "assets.bin"
+            with patch.object(BUILD, "pack_models", return_value=None):
+                ok = BUILD.build_assets_integrated(
+                    [], [], None, None, None, str(output), afe_model_dirs=[str(model)]
+                )
+            self.assertFalse(ok)
+            self.assertFalse(output.exists())
+
+    def test_cli_packs_vadnet_with_and_without_noise_suppression(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base, original = self.base_pack(root)
+            vad = root / "models/vadnet_model/vadnet1_medium"
+            ns = root / "models/nsnet_model/nsnet2"
+            for folder, prefix in ((vad, "vadn1"), (ns, "nsnet2")):
+                folder.mkdir(parents=True)
+                (folder / f"{prefix}_index").write_bytes(b"index")
+                (folder / f"{prefix}_data").write_bytes(f"{prefix} weights".encode())
+            config = root / "sdkconfig"
+            output = root / "configured.bin"
+            args = [sys.executable, str(ROOT / "scripts/build_default_assets.py"),
+                    "--sdkconfig", str(config), "--output", str(output),
+                    "--esp_sr_model_path", str(root / "models"), "--noto_fonts_path", str(root)]
+            for noise in (False, True):
+                options = "CONFIG_WAKE_WORD_DISABLED=y\nCONFIG_SR_VADN_VADNET1_MEDIUM=y\n"
+                if noise:
+                    options += "CONFIG_USE_AFE_NSNET2=y\nCONFIG_SR_NSN_NSNET2=y\n"
+                config.write_text(options, encoding="utf-8")
+                for extra in ([], ["--base_assets", str(base)]):
+                    with self.subTest(noise=noise, custom=bool(extra)):
+                        result = subprocess.run(args + extra, text=True, capture_output=True)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        files = BUILD.read_assets_entries(output)
+                        models = files[json.loads(files["index.json"][0])["srmodels"]][0]
+                        self.assertEqual(struct.unpack_from("<I", models)[0], 2 if noise else 1)
+                        self.assertIn(b"vadnet1_medium\0", models)
+                        self.assertIn(b"vadn1 weights", models)
+                        self.assertEqual(b"nsnet2 weights" in models, noise)
+                        if extra:
+                            self.assertEqual(files["image.bin"], original["image.bin"])
+            (vad / "vadn1_index").unlink()
+            result = subprocess.run(args, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("VADNet1 medium", result.stderr)
 
     def test_cli_rejects_assets_that_exceed_partition_size(self):
         with tempfile.TemporaryDirectory() as directory:

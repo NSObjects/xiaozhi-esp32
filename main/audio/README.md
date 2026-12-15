@@ -43,6 +43,10 @@ For an A/B build with the pinned ESP-SR 2.4.7 component:
   when the experiment is enabled. Flash the generated assets with the firmware,
   or deliver the matching assets image through the device's assets update path.
   The application OTA writes the app slot only.
+- VAD defaults to WebRTC. Select `CONFIG_SR_VADN_VADNET1_MEDIUM=y` to bundle
+  VADNet1 medium in either assets format. You can select VADNet1 medium
+  independently of NSNet2. Check the startup pipeline after updating assets. The
+  engine warns if the requested VAD model is missing from the loaded assets.
 - Optionally enable `CONFIG_AFE_VAD_TUNING=y` and adjust
   `CONFIG_AFE_VAD_MIN_SPEECH_MS` (128),
   `CONFIG_AFE_VAD_MIN_NOISE_MS` (200) and
