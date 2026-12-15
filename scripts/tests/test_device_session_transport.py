@@ -102,13 +102,29 @@ int main() {
 #define pdMS_TO_TICKS(ms) (ms)
 #define ESP_LOGE(...)
 #define ESP_LOGI(...)
+constexpr int pdPASS = 1;
+bool hold_dial = false, fail_task = false;
+std::function<void()> run_dial;
+int xTaskCreate(void (*entry)(void*), const char*, int, void* arg, int, void*) {
+    if (fail_task) return 0;
+    if (hold_dial) {
+        assert(!run_dial);
+        run_dial = [=] { entry(arg); };
+    } else {
+        entry(arg);
+    }
+    return pdPASS;
+}
+void vTaskDelete(void*) {}
+bool forbid_wait = false;
 using EventBits_t = unsigned;
 using EventGroupHandle_t = unsigned*;
 EventGroupHandle_t xEventGroupCreate() { return new unsigned(0); }
 void vEventGroupDelete(EventGroupHandle_t e) { delete e; }
 void xEventGroupClearBits(EventGroupHandle_t e, unsigned mask) { *e &= ~mask; }
 void xEventGroupSetBits(EventGroupHandle_t e, unsigned bits) { *e |= bits; }
-unsigned xEventGroupWaitBits(EventGroupHandle_t e, unsigned mask, bool clear, bool, int) {
+unsigned xEventGroupWaitBits(EventGroupHandle_t e, unsigned mask, bool clear, bool, int delay) {
+    assert(!forbid_wait || delay == 0);
     auto bits = *e & mask;
     if (clear) *e &= ~mask;
     return bits;
@@ -225,6 +241,8 @@ struct SystemInfo {
             "void WebsocketProtocol::ReportTransportError(",
             "void WebsocketProtocol::SetDeviceSessionNetworkAvailable(",
             "void WebsocketProtocol::LoseTransport()",
+            "bool WebsocketProtocol::StartIdleDial()",
+            "bool WebsocketProtocol::AdvanceIdleDial(",
             "void WebsocketProtocol::ConnectIdle()",
             "void WebsocketProtocol::ProcessPending()",
             "void WebsocketProtocol::StopVoice()",
@@ -232,7 +250,9 @@ struct SystemInfo {
             "bool WebsocketProtocol::DrainSessionControls()",
             "bool WebsocketProtocol::WaitForConversation(",
             "bool WebsocketProtocol::OpenAudioChannel()",
+            "bool WebsocketProtocol::PrepareTransport(",
             "bool WebsocketProtocol::OpenTransport()",
+            "bool WebsocketProtocol::AcceptTransport(",
         ):
             driver += definition(source, signature).replace(
                 "device_session::State::Clock::now()", "test_now"
@@ -322,6 +342,72 @@ int main() {
     assert(app.pending == pending && closed == 2 && retired->pongs == 0);
 
     ota_hint = echo_v2 = true;
+    forbid_wait = true;
+    {
+        WebsocketProtocol ws;
+        hold_dial = true;
+        net.mode = Mode::Success;
+        ws.SetDeviceSessionNetworkAvailable(true);
+        auto slow = net.latest;
+        assert(run_dial && !slow->connected && !ws.UsesDeviceSessionV2());
+        ws.ProcessPending();
+        ws.SetDeviceSessionNetworkAvailable(false);
+        ws.SetDeviceSessionNetworkAvailable(true);
+        assert(net.latest == slow);
+        std::exchange(run_dial, {})();
+        hold_dial = false;
+        ws.ProcessPending();
+        ws.ProcessPending();
+        assert(!slow->connected && slow->messages.empty());
+        assert(net.latest != slow && ws.UsesDeviceSessionV2());
+    }
+    {
+        WebsocketProtocol ws;
+        net.mode = Mode::NoHello;
+        ws.SetDeviceSessionNetworkAvailable(true);
+        auto waiting = net.latest;
+        assert(waiting->messages.size() == 1 && !ws.UsesDeviceSessionV2());
+        test_now += 9s;
+        ws.ProcessPending();
+        waiting->data("hello", 5, false);
+        ws.ProcessPending();
+        assert(ws.UsesDeviceSessionV2() && net.latest == waiting);
+    }
+    {
+        WebsocketProtocol ws;
+        net.mode = Mode::NoHello;
+        ws.SetDeviceSessionNetworkAvailable(true);
+        auto expired = net.latest;
+        test_now += 10s;
+        ws.ProcessPending();
+        expired->data("hello", 5, false);
+        net.mode = Mode::Success;
+        fail_task = true;
+        test_now += 2s;
+        ws.ProcessPending();
+        assert(!ws.UsesDeviceSessionV2() && !net.latest->connected);
+        fail_task = false;
+        test_now += 4s;
+        ws.ProcessPending();
+        assert(net.latest != expired && ws.UsesDeviceSessionV2());
+    }
+    {
+        hold_dial = true;
+        { WebsocketProtocol ws; ws.SetDeviceSessionNetworkAvailable(true); }
+        std::exchange(run_dial, {})();
+        assert(!net.latest->connected);
+        hold_dial = false;
+    }
+    forbid_wait = false;
+    {
+        WebsocketProtocol ws;
+        hold_dial = true;
+        ws.SetDeviceSessionNetworkAvailable(true);
+        auto joining = net.latest;
+        std::exchange(run_dial, {})();
+        hold_dial = false;
+        assert(ws.OpenAudioChannel() && ws.UsesDeviceSessionV2() && net.latest == joining);
+    }
     {
         WebsocketProtocol ws;
         net.mode = Mode::ConnectFail;
