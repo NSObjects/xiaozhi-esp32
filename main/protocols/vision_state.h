@@ -1,6 +1,9 @@
 #pragma once
 
+#include <arpa/inet.h>
+#include <sys/socket.h>
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <string>
 #include "device_session_wire.h"
@@ -8,19 +11,46 @@
 namespace vision {
 constexpr char kFeature[] = "vision_jpeg";
 
-// Only an exact same-origin sibling of the provisioned WSS endpoint may
-// receive a bearer token. Never accept a redirect or a server-selected host.
+// Plain uploads are limited to literal LAN or loopback IPv4 addresses. Check
+// the canonical spelling as lwIP can also accept abbreviated or octal hosts.
+inline bool LocalEndpoint(std::string_view authority) {
+    const auto colon = authority.find(':');
+    if (colon != std::string_view::npos) {
+        auto port = authority.substr(colon + 1);
+        uint16_t value = 0;
+        auto end = port.data() + port.size();
+        auto result = std::from_chars(port.data(), end, value);
+        if (result.ec != std::errc{} || result.ptr != end || value == 0)
+            return false;
+    }
+    const std::string host(authority.substr(0, colon));
+    in_addr addr{};
+    char canonical[INET_ADDRSTRLEN]{};
+    if (inet_pton(AF_INET, host.c_str(), &addr) != 1 ||
+        !inet_ntop(AF_INET, &addr, canonical, sizeof(canonical)) || host != canonical)
+        return false;
+    const auto ip = ntohl(addr.s_addr);
+    return (ip >> 24) == 10 || (ip >> 24) == 127 || (ip >> 16) == 0xc0a8 || (ip >> 20) == 0xac1;
+}
+
+// A bearer token can only go to the exact sibling of the provisioned socket.
 inline std::string UploadURL(std::string_view socket) {
     constexpr std::string_view suffix = "/device/ws";
-    if (socket.size() > 512 || socket.substr(0, 6) != "wss://" ||
+    const bool secure = socket.substr(0, 6) == "wss://";
+    if (socket.size() > 512 || (!secure && socket.substr(0, 5) != "ws://") ||
         socket.find_first_of("@?#%\\\r\n\t ") != std::string_view::npos ||
-        socket.find("/../") != std::string_view::npos || socket.find('/', 6) <= 6 ||
-        socket.size() < 7 + suffix.size() ||
-        socket.substr(socket.size() - suffix.size()) != suffix) {
+        socket.find("/../") != std::string_view::npos) {
         return {};
     }
-    return "https://" + std::string(socket.substr(6, socket.size() - 6 - suffix.size())) +
-           "/device/vision/frame";
+    socket.remove_prefix(secure ? 6 : 5);
+    const auto slash = socket.find('/');
+    if (slash == 0 || socket.size() <= suffix.size() ||
+        socket.substr(socket.size() - suffix.size()) != suffix ||
+        (!secure && !LocalEndpoint(socket.substr(0, slash)))) {
+        return {};
+    }
+    socket.remove_suffix(suffix.size());
+    return (secure ? "https://" : "http://") + std::string(socket) + "/device/vision/frame";
 }
 
 struct Config {
